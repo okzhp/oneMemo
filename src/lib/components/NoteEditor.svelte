@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { processAndStoreImage, resolveImageSrc } from '../editor/image';
+  import { deleteStoredAttachment, processAndStoreImage, resolveImageSrc } from '../editor/image';
   import {
     blocksToMarkdown,
+    escapeHtml,
     extractNoteMeta,
     markdownToBlocks,
     nextBlockId,
@@ -335,24 +336,102 @@
 
   function applyInlineStyle(cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough' | 'code'): void {
     if (isTrash) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+
+    const anchorEl =
+      sel.anchorNode?.nodeType === Node.ELEMENT_NODE
+        ? (sel.anchorNode as HTMLElement)
+        : sel.anchorNode?.parentElement;
+    const editableRoot = anchorEl?.closest<HTMLElement>('.rich-editable');
+    if (!editableRoot) return;
+
     if (cmd === 'code') {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
       const range = sel.getRangeAt(0);
-      const code = document.createElement('code');
-      code.textContent = range.toString();
-      range.deleteContents();
-      range.insertNode(code);
-      range.setStartAfter(code);
-      range.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(range);
+      const ancestorCode =
+        range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+          ? (range.commonAncestorContainer as HTMLElement).closest('code')
+          : range.commonAncestorContainer.parentElement?.closest('code');
+
+      if (ancestorCode && editableRoot.contains(ancestorCode)) {
+        const textNode = document.createTextNode(ancestorCode.textContent ?? '');
+        ancestorCode.replaceWith(textNode);
+        const nextRange = document.createRange();
+        nextRange.selectNodeContents(textNode);
+        nextRange.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(nextRange);
+      } else if (!range.collapsed) {
+        const code = document.createElement('code');
+        code.textContent = range.toString();
+        range.deleteContents();
+        range.insertNode(code);
+        range.setStartAfter(code);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        return;
+      }
     } else {
       document.execCommand(cmd);
     }
-    const activeEl = document.activeElement;
-    if (activeEl instanceof HTMLElement) {
-      activeEl.dispatchEvent(new Event('input', { bubbles: true }));
+    editableRoot.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function handlePasteMultiline(
+    idx: number,
+    beforeHtml: string,
+    afterHtml: string,
+    lines: string[]
+  ): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+
+    const copy = [...blocks];
+    const hasBefore = stripHtmlToText(beforeHtml).trim() !== '';
+    const hasAfter = stripHtmlToText(afterHtml).trim() !== '';
+
+    // 空块直接按 Markdown 解析为多块（支持粘贴待办清单、标题、列表或表格）
+    if (!hasBefore && !hasAfter) {
+      const parsed = markdownToBlocks(lines.join('\n'));
+      const insertList = idx === 0 && parsed[0]?.type === 'p'
+        ? [{ ...parsed[0], type: blk.type }, ...parsed.slice(1)]
+        : parsed;
+      copy.splice(idx, 1, ...insertList);
+      commit(copy, true);
+      const lastIdx = idx + insertList.length - 1;
+      const lastBlk = copy[lastIdx];
+      if (lastBlk && lastBlk.type !== 'table' && lastBlk.type !== 'image') {
+        focusBlock(lastIdx, 'end');
+      }
+      return;
+    }
+
+    const firstLine = lines[0] ?? '';
+    const restLines = lines.slice(1);
+    copy[idx] = { ...blk, html: beforeHtml + escapeHtml(firstLine) };
+
+    const extraBlocks = restLines.length > 0 ? markdownToBlocks(restLines.join('\n')) : [];
+    if (extraBlocks.length > 0 && hasAfter) {
+      const tail = extraBlocks[extraBlocks.length - 1];
+      if (tail.type !== 'table' && tail.type !== 'image') {
+        extraBlocks[extraBlocks.length - 1] = { ...tail, html: tail.html + afterHtml };
+      } else {
+        extraBlocks.push({ id: nextBlockId(), type: 'p', html: afterHtml });
+      }
+    } else if (hasAfter) {
+      copy[idx] = { ...copy[idx], html: (copy[idx] as TextBlock).html + afterHtml } as TextBlock;
+    }
+
+    if (extraBlocks.length > 0) {
+      copy.splice(idx + 1, 0, ...extraBlocks);
+    }
+    commit(copy, true);
+    const focusIdx = idx + extraBlocks.length;
+    const focusTarget = copy[focusIdx];
+    if (focusTarget && focusTarget.type !== 'table' && focusTarget.type !== 'image') {
+      focusBlock(focusIdx, 'end');
     }
   }
 
@@ -678,12 +757,20 @@
   }
 
   function deleteBlock(blockIdx: number): void {
+    const removed = blocks[blockIdx];
     const copy = [...blocks];
     copy.splice(blockIdx, 1);
     if (copy.length === 0) {
       copy.push({ id: nextBlockId(), type: 'h1', html: '' });
     }
     commit(copy, true);
+
+    if (removed?.type === 'image' && removed.src.startsWith('attachment://')) {
+      const stillReferenced = copy.some((b) => b.type === 'image' && b.src === removed.src);
+      if (!stillReferenced) {
+        void deleteStoredAttachment(removed.src);
+      }
+    }
   }
 
   function handleTableCellTab(blockIdx: number, rowIdx: number, colIdx: number, shift: boolean): void {
@@ -1326,7 +1413,7 @@
                   {/if}
 
                   {#if !isTrash}
-                    <div class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
+                    <div class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity flex items-center gap-1">
                       <button
                         type="button"
                         class="px-2 py-1 rounded-md text-xs font-medium cursor-pointer shadow-sm"
@@ -1377,6 +1464,7 @@
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
                     onSlashChange={(p) => handleSlashChange(idx, p)}
                     onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
@@ -1400,6 +1488,7 @@
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
                     onSlashChange={(p) => handleSlashChange(idx, p)}
                     onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
@@ -1425,6 +1514,7 @@
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
                     onSlashChange={(p) => handleSlashChange(idx, p)}
                     onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
@@ -1447,6 +1537,7 @@
                 onNavigate={(d) => handleNavigate(idx, d)}
                 onTransform={(k, r) => handleTransform(idx, k, r)}
                 onPasteImage={(f) => void insertImageFile(f)}
+                onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
                 onSlashChange={(p) => handleSlashChange(idx, p)}
                 onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
               />

@@ -257,7 +257,7 @@
             </div>
 
             {#if !note.deleted_at}
-              <div class="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity">
+              <div class="opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 flex items-center gap-0.5 transition-opacity">
                 <button
                   type="button"
                   class="p-1 rounded cursor-pointer"

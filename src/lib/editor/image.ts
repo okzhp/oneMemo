@@ -55,6 +55,20 @@ export async function resolveImageSrc(src: string): Promise<string> {
   return resolved;
 }
 
+/**
+ * 清理本地不再被引用的 `attachment://<id>` 附件与内存缓存
+ */
+export async function deleteStoredAttachment(src: string): Promise<void> {
+  if (!src.startsWith('attachment://')) return;
+  const id = src.slice('attachment://'.length);
+  attachmentCache.delete(id);
+  try {
+    await memoApi.deleteAttachment(id);
+  } catch {
+    // 忽略孤立附件清理失败，不影响主编辑流程
+  }
+}
+
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

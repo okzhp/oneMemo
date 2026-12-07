@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Folder, NavView, ThemePreference } from '../types';
 
   interface Props {
@@ -13,6 +14,7 @@
     mobileOpen: boolean;
     onSelectNav: (nav: NavView) => void;
     onCreateFolder: (name: string) => void;
+    onRenameFolder: (id: string, name: string) => void;
     onDeleteFolder: (id: string) => void;
     onCycleTheme: () => void;
     onCloseMobile: () => void;
@@ -30,6 +32,7 @@
     mobileOpen,
     onSelectNav,
     onCreateFolder,
+    onRenameFolder,
     onDeleteFolder,
     onCycleTheme,
     onCloseMobile,
@@ -37,25 +40,140 @@
 
   let addingFolder = $state(false);
   let newFolderName = $state('');
+  let addFolderError = $state('');
   let folderInputEl = $state<HTMLInputElement | null>(null);
+  let cancelAddGuard = false;
 
-  function openAddFolder(): void {
-    addingFolder = !addingFolder;
-    if (addingFolder) {
-      newFolderName = '';
-      requestAnimationFrame(() => folderInputEl?.focus());
-    }
+  let editingFolderId = $state<string | null>(null);
+  let editFolderName = $state('');
+  let editFolderError = $state('');
+  let editInputEl = $state<HTMLInputElement | null>(null);
+  let cancelEditGuard = false;
+
+  // Delete folder confirmation <dialog> state
+  let pendingDeleteFolder = $state<Folder | null>(null);
+  let deleteDialogEl = $state<HTMLDialogElement | null>(null);
+  let deletePressedOutside = false;
+
+  function isDuplicateName(rawName: string, excludeId?: string): boolean {
+    const normalized = rawName.trim().toLowerCase();
+    if (!normalized) return false;
+    return folders.some(
+      (f) => f.id !== excludeId && f.name.trim().toLowerCase() === normalized
+    );
   }
 
-  function submitFolder(): void {
+  function openAddFolder(): void {
+    if (addingFolder) {
+      cancelAddFolder();
+      return;
+    }
+    cancelRenameFolder();
+    addingFolder = true;
+    newFolderName = '';
+    addFolderError = '';
+    cancelAddGuard = false;
+    requestAnimationFrame(() => folderInputEl?.focus());
+  }
+
+  function cancelAddFolder(): void {
+    cancelAddGuard = true;
+    newFolderName = '';
+    addFolderError = '';
+    addingFolder = false;
+  }
+
+  function submitFolder(fromBlur = false): void {
+    if (cancelAddGuard) {
+      cancelAddGuard = false;
+      return;
+    }
     const trimmed = newFolderName.trim();
     if (!trimmed) {
       addingFolder = false;
+      addFolderError = '';
       return;
     }
+    if (isDuplicateName(trimmed)) {
+      addFolderError = '已存在同名文件夹';
+      if (!fromBlur) {
+        requestAnimationFrame(() => folderInputEl?.focus());
+      }
+      return;
+    }
+    cancelAddGuard = true;
     onCreateFolder(trimmed);
     newFolderName = '';
+    addFolderError = '';
     addingFolder = false;
+  }
+
+  function startRenameFolder(folder: Folder): void {
+    cancelAddFolder();
+    editingFolderId = folder.id;
+    editFolderName = folder.name;
+    editFolderError = '';
+    cancelEditGuard = false;
+    requestAnimationFrame(() => {
+      editInputEl?.focus();
+      editInputEl?.select();
+    });
+  }
+
+  function cancelRenameFolder(): void {
+    cancelEditGuard = true;
+    editingFolderId = null;
+    editFolderName = '';
+    editFolderError = '';
+  }
+
+  function submitRenameFolder(folder: Folder, fromBlur = false): void {
+    if (cancelEditGuard) {
+      cancelEditGuard = false;
+      return;
+    }
+    const trimmed = editFolderName.trim();
+    if (!trimmed || trimmed === folder.name) {
+      editingFolderId = null;
+      editFolderName = '';
+      editFolderError = '';
+      return;
+    }
+    if (isDuplicateName(trimmed, folder.id)) {
+      editFolderError = '已存在同名文件夹';
+      if (!fromBlur) {
+        requestAnimationFrame(() => editInputEl?.focus());
+      }
+      return;
+    }
+    cancelEditGuard = true;
+    onRenameFolder(folder.id, trimmed);
+    editingFolderId = null;
+    editFolderName = '';
+    editFolderError = '';
+  }
+
+  async function requestDeleteFolder(folder: Folder): Promise<void> {
+    pendingDeleteFolder = folder;
+    await tick();
+    deleteDialogEl?.showModal();
+  }
+
+  function isPointerOutsideDialog(e: PointerEvent): boolean {
+    if (!deleteDialogEl) return false;
+    const r = deleteDialogEl.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+
+  function handleDeleteDialogClose(): void {
+    if (!deleteDialogEl) return;
+    const choice = deleteDialogEl.returnValue;
+    deleteDialogEl.returnValue = '';
+    const target = pendingDeleteFolder;
+    pendingDeleteFolder = null;
+    if (choice === 'confirm' && target) {
+      onDeleteFolder(target.id);
+    }
   }
 
   const themeLabel = $derived(
@@ -187,56 +305,115 @@
         bind:value={newFolderName}
         type="text"
         placeholder="输入名称，回车新建"
+        aria-invalid={Boolean(addFolderError)}
         class="w-full px-2.5 py-1.5 rounded-lg text-xs border outline-none"
-        style="background: var(--m-card); border-color: var(--m-accent); color: var(--m-fg);"
-        onkeydown={(e) => {
-          if (e.key === 'Enter') submitFolder();
-          if (e.key === 'Escape') addingFolder = false;
+        style="background: var(--m-card); border-color: {addFolderError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
+        oninput={() => {
+          addFolderError = isDuplicateName(newFolderName) ? '已存在同名文件夹' : '';
         }}
-        onblur={submitFolder}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitFolder(false);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            cancelAddFolder();
+          }
+        }}
+        onblur={() => submitFolder(true)}
       />
+      {#if addFolderError}
+        <p class="mt-1 px-1 text-[11px]" style="color: var(--m-danger);" role="alert">{addFolderError}</p>
+      {/if}
     </div>
   {/if}
 
   <!-- Folders List -->
   <div class="mt-1.5 px-2.5 space-y-0.5 flex-1 overflow-y-auto thin-scroll">
     {#each folders as folder (folder.id)}
-      <div
-        class="group rounded-lg flex items-center justify-between text-xs transition-colors"
-        style="background: {activeNav === folder.id ? 'var(--m-active)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
-      >
-        <button
-          type="button"
-          class="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left cursor-pointer"
-          style="font-weight: {activeNav === folder.id ? '500' : '400'};"
-          onclick={() => onSelectNav(folder.id)}
+      {#if editingFolderId === folder.id}
+        <div class="px-0.5 py-0.5">
+          <input
+            bind:this={editInputEl}
+            bind:value={editFolderName}
+            type="text"
+            aria-label="重命名文件夹"
+            aria-invalid={Boolean(editFolderError)}
+            class="w-full px-2.5 py-1.5 rounded-lg text-xs border outline-none"
+            style="background: var(--m-card); border-color: {editFolderError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
+            oninput={() => {
+              editFolderError = isDuplicateName(editFolderName, folder.id) ? '已存在同名文件夹' : '';
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                submitRenameFolder(folder, false);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelRenameFolder();
+              }
+            }}
+            onblur={() => submitRenameFolder(folder, true)}
+          />
+          {#if editFolderError}
+            <p class="mt-1 px-1 text-[11px]" style="color: var(--m-danger);" role="alert">{editFolderError}</p>
+          {/if}
+        </div>
+      {:else}
+        <div
+          class="group rounded-lg flex items-center justify-between text-xs transition-colors"
+          style="background: {activeNav === folder.id ? 'var(--m-active)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0" style="color: {activeNav === folder.id ? 'var(--m-accent)' : 'currentColor'};">
-            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-          </svg>
-          <span class="truncate">{folder.name}</span>
-        </button>
-
-        <div class="flex items-center pr-2 gap-1">
           <button
             type="button"
-            class="opacity-0 group-hover:opacity-100 p-0.5 rounded transition-opacity cursor-pointer"
-            style="color: var(--m-muted);"
-            title="删除文件夹（保留备忘录）"
-            aria-label="删除文件夹"
-            onclick={(e) => {
-              e.stopPropagation();
-              onDeleteFolder(folder.id);
-            }}
+            class="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left cursor-pointer"
+            style="font-weight: {activeNav === folder.id ? '500' : '400'};"
+            onclick={() => onSelectNav(folder.id)}
+            ondblclick={() => startRenameFolder(folder)}
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0" style="color: {activeNav === folder.id ? 'var(--m-accent)' : 'currentColor'};">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
+            <span class="truncate">{folder.name}</span>
           </button>
-          <span class="tabular-nums opacity-75">{folderCounts[folder.id] ?? 0}</span>
+
+          <div class="flex items-center pr-2 gap-0.5">
+            <button
+              type="button"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 p-1 rounded transition-opacity cursor-pointer"
+              style="color: var(--m-muted);"
+              title="重命名文件夹"
+              aria-label="重命名文件夹 {folder.name}"
+              onclick={(e) => {
+                e.stopPropagation();
+                startRenameFolder(folder);
+              }}
+            >
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 p-1 rounded transition-opacity cursor-pointer"
+              style="color: var(--m-muted);"
+              title="删除文件夹（保留备忘录）"
+              aria-label="删除文件夹 {folder.name}"
+              onclick={(e) => {
+                e.stopPropagation();
+                void requestDeleteFolder(folder);
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+            <span class="tabular-nums opacity-75 pl-0.5">{folderCounts[folder.id] ?? 0}</span>
+          </div>
         </div>
-      </div>
+      {/if}
     {/each}
   </div>
 
@@ -257,3 +434,62 @@
     </button>
   </div>
 </aside>
+
+<!-- Native Delete Folder Confirmation <dialog> (Modern Web Guidance) -->
+<dialog
+  bind:this={deleteDialogEl}
+  closedby="any"
+  aria-labelledby="delete-folder-title"
+  class="m-auto w-[min(360px,calc(100vw-32px))] rounded-2xl shadow-2xl"
+  onclose={handleDeleteDialogClose}
+  onpointerdown={(e) => {
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      deletePressedOutside = isPointerOutsideDialog(e);
+    }
+  }}
+  onpointerup={(e) => {
+    if (!('closedBy' in HTMLDialogElement.prototype) && deletePressedOutside && isPointerOutsideDialog(e)) {
+      deleteDialogEl?.close();
+    }
+    deletePressedOutside = false;
+  }}
+>
+  {#if pendingDeleteFolder}
+    {@const affectedCount = folderCounts[pendingDeleteFolder.id] ?? 0}
+    <div
+      class="rounded-2xl border p-5"
+      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+    >
+      <h1 id="delete-folder-title" class="text-sm font-semibold mb-2">
+        删除文件夹「{pendingDeleteFolder.name}」？
+      </h1>
+      <p class="text-xs leading-relaxed mb-5" style="color: var(--m-muted);">
+        {#if affectedCount > 0}
+          该文件夹中的 <strong style="color: var(--m-fg);">{affectedCount}</strong> 条备忘录将移至未分类保留，不会被删除。
+        {:else}
+          删除后将无法在文件夹栏查看该分组，不会影响你的其他备忘录。
+        {/if}
+      </p>
+      <form method="dialog" class="flex items-center justify-end gap-2">
+        <!-- svelte-ignore a11y_autofocus -->
+        <button
+          type="submit"
+          value="cancel"
+          autofocus
+          class="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+          style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          取消
+        </button>
+        <button
+          type="submit"
+          value="confirm"
+          class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+          style="background: var(--m-danger); color: #ffffff;"
+        >
+          确认删除
+        </button>
+      </form>
+    </div>
+  {/if}
+</dialog>

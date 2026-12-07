@@ -117,3 +117,8 @@ pub fn get_attachment(
 ) -> Result<Option<Attachment>, String> {
     lock_db(&state)?.get_attachment(&id)
 }
+
+#[tauri::command]
+pub fn delete_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    lock_db(&state)?.delete_attachment(&id)
+}

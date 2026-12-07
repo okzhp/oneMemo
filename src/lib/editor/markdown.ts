@@ -177,9 +177,30 @@ export function stripHtmlToText(html: string): string {
   return unescapeHtml(html.replace(/<[^>]+>/g, '')).replace(/\u00a0/g, ' ');
 }
 
+function splitUnescapedPipes(raw: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\\' && raw[i + 1] === '|') {
+      current += '|';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current);
+  return cells;
+}
+
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map((cell) => inlineMarkdownToHtml(cell.trim()));
+  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  return splitUnescapedPipes(trimmed).map((cell) => inlineMarkdownToHtml(cell.trim()));
 }
 
 function isTableSeparator(line: string): boolean {
@@ -428,9 +449,7 @@ export function extractNoteMeta(content: string): NoteMeta {
 
     if (raw.startsWith('|') && raw.endsWith('|')) {
       hasTable = true;
-      const cleanCells = raw
-        .slice(1, -1)
-        .split('|')
+      const cleanCells = splitUnescapedPipes(raw.slice(1, -1))
         .map((c) => stripMarkdownDecorators(c.trim()))
         .filter(Boolean)
         .join(' · ');

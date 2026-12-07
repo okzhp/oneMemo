@@ -18,6 +18,7 @@
     onNavigate?: (dir: 'up' | 'down') => void;
     onTransform?: (kind: TextBlockKind, restHtml: string) => void;
     onPasteImage?: (file: File) => void;
+    onPasteMultiline?: (beforeHtml: string, afterHtml: string, lines: string[]) => void;
     onTab?: (shift: boolean) => void;
     onSlashChange?: (payload: SlashTriggerPayload | null) => void;
     onSlashKeyDown?: (e: KeyboardEvent) => boolean;
@@ -38,6 +39,7 @@
     onNavigate,
     onTransform,
     onPasteImage,
+    onPasteMultiline,
     onTab,
     onSlashChange,
     onSlashKeyDown,
@@ -401,10 +403,18 @@
       }
     }
 
-    // 粘贴纯文本或消毒后的轻量行内格式，避免带入外部杂乱字号与背景色
+    // 粘贴多行纯文本时按行自动拆块（表格单元格内未传入 onPasteMultiline，仍压为单行）
     e.preventDefault();
     const rawHtml = dt.getData('text/html');
     const plain = dt.getData('text/plain');
+    if (onPasteMultiline && /\r?\n/.test(plain)) {
+      const [beforeHtml, afterHtml] = splitHtmlAtCaret();
+      const lines = plain.replace(/\r\n/g, '\n').split('\n');
+      lastSlashSpan = null;
+      onSlashChange?.(null);
+      onPasteMultiline(beforeHtml, afterHtml, lines);
+      return;
+    }
     if (rawHtml && !plain.includes('\n')) {
       const clean = sanitizeInlineHtml(rawHtml);
       document.execCommand('insertHTML', false, clean);

@@ -25,8 +25,11 @@
   let toastActionLabel = $state('');
   let toastActionFn = $state<(() => void) | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // 按 noteId 维护防抖保存队列，防止快速切换笔记/刷新/关闭窗口时丢失最近编辑
+  const pendingSaves = new Map<string, { content: string; timer: ReturnType<typeof setTimeout> }>();
+  const inflightSaves = new Map<string, Promise<void>>();
 
   let noteListRef = $state<{ focusSearch: () => void } | undefined>(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
@@ -65,7 +68,51 @@
     }, 3400);
   }
 
+  function updateSaveState(): void {
+    saveState = pendingSaves.size > 0 || inflightSaves.size > 0 ? 'saving' : 'saved';
+  }
+
+  function flushNoteSave(noteId: string): Promise<void> {
+    const entry = pendingSaves.get(noteId);
+    if (!entry) {
+      return inflightSaves.get(noteId) ?? Promise.resolve();
+    }
+    clearTimeout(entry.timer);
+    pendingSaves.delete(noteId);
+    const contentToSave = entry.content;
+
+    const run = memoApi
+      .updateNote(noteId, contentToSave)
+      .then((saved) => {
+        // 若落盘期间用户又产生了更新的待保存内容，不以旧响应覆盖乐观态
+        if (!pendingSaves.has(saved.id)) {
+          allNotes = allNotes.map((n) => (n.id === saved.id ? saved : n));
+          visibleNotes = visibleNotes.map((n) => (n.id === saved.id ? saved : n));
+        }
+      })
+      .catch(() => {
+        showToast('本地保存失败，请重试');
+      })
+      .finally(() => {
+        if (inflightSaves.get(noteId) === run) {
+          inflightSaves.delete(noteId);
+        }
+        updateSaveState();
+      });
+
+    inflightSaves.set(noteId, run);
+    updateSaveState();
+    return run;
+  }
+
+  async function flushAllPendingSaves(): Promise<void> {
+    const ids = new Set<string>([...pendingSaves.keys(), ...inflightSaves.keys()]);
+    if (ids.size === 0) return;
+    await Promise.all(Array.from(ids, (id) => flushNoteSave(id)));
+  }
+
   async function refreshAll(preserveSelection = true): Promise<void> {
+    await flushAllPendingSaves();
     const [nextFolders, activeList, trashedList] = await Promise.all([
       memoApi.listFolders(),
       memoApi.listNotes({ trashed: false }),
@@ -78,6 +125,7 @@
   }
 
   async function refreshVisible(preserveSelection = true): Promise<void> {
+    await flushAllPendingSaves();
     const query =
       activeNav === 'trash'
         ? { trashed: true, search: searchQuery || undefined }
@@ -109,6 +157,7 @@
   }
 
   async function handleCreateNote(): Promise<void> {
+    await flushAllPendingSaves();
     if (activeNav === 'trash') activeNav = 'all';
     const folderId =
       activeNav !== 'all' && activeNav !== 'pinned' ? activeNav : (folders[0]?.id ?? null);
@@ -124,26 +173,19 @@
   }
 
   function handleChangeContent(noteId: string, content: string): void {
-    // Local-First 乐观更新内存态，防抖落盘 SQLite，保证输入零卡顿
+    // Local-First 乐观更新内存态，按 noteId 防抖落盘 SQLite，切换/关闭前强制 flush
     const now = Date.now();
     allNotes = allNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
     visibleNotes = visibleNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
-    saveState = 'saving';
 
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      void memoApi
-        .updateNote(noteId, content)
-        .then((saved) => {
-          allNotes = allNotes.map((n) => (n.id === saved.id ? saved : n));
-          visibleNotes = visibleNotes.map((n) => (n.id === saved.id ? saved : n));
-          saveState = 'saved';
-        })
-        .catch(() => {
-          saveState = 'saved';
-          showToast('本地保存失败，请重试');
-        });
+    const prev = pendingSaves.get(noteId);
+    if (prev) clearTimeout(prev.timer);
+
+    const timer = setTimeout(() => {
+      void flushNoteSave(noteId);
     }, 240);
+    pendingSaves.set(noteId, { content, timer });
+    updateSaveState();
   }
 
   async function handleTogglePin(noteId: string): Promise<void> {
@@ -159,6 +201,7 @@
   }
 
   async function handleSoftDelete(noteId: string): Promise<void> {
+    await flushNoteSave(noteId);
     await memoApi.softDeleteNote(noteId);
     if (activeNoteId === noteId) {
       mobileStage = 'list';
@@ -192,11 +235,25 @@
   }
 
   async function handleCreateFolder(name: string): Promise<void> {
-    const created = await memoApi.createFolder(name);
-    activeNav = created.id;
-    mobileSidebarOpen = false;
-    await refreshAll(false);
-    showToast(`已创建文件夹「${created.name}」`);
+    try {
+      const created = await memoApi.createFolder(name);
+      activeNav = created.id;
+      mobileSidebarOpen = false;
+      await refreshAll(false);
+      showToast(`已创建文件夹「${created.name}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err || '创建文件夹失败'));
+    }
+  }
+
+  async function handleRenameFolder(id: string, name: string): Promise<void> {
+    try {
+      const updated = await memoApi.renameFolder(id, name);
+      await refreshAll(true);
+      showToast(`已重命名为「${updated.name}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err || '重命名文件夹失败'));
+    }
   }
 
   async function handleDeleteFolder(id: string): Promise<void> {
@@ -248,15 +305,29 @@
       }
     };
 
+    const onBeforeUnload = () => {
+      void flushAllPendingSaves();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushAllPendingSaves();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       stopStorageSync();
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      void flushAllPendingSaves();
     };
   });
 </script>
 
-<div class="h-screen w-screen flex overflow-hidden relative" style="background: var(--m-bg); color: var(--m-fg);">
+<div class="safe-area-shell w-screen flex overflow-hidden relative" style="background: var(--m-bg); color: var(--m-fg);">
   {#if sidebarDesktopOpen || mobileSidebarOpen}
     <Sidebar
       {folders}
@@ -270,6 +341,7 @@
       mobileOpen={mobileSidebarOpen}
       onSelectNav={handleSelectNav}
       onCreateFolder={(name) => void handleCreateFolder(name)}
+      onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
       onDeleteFolder={(id) => void handleDeleteFolder(id)}
       onCycleTheme={cycleTheme}
       onCloseMobile={() => (mobileSidebarOpen = false)}
@@ -286,6 +358,9 @@
       {searchQuery}
       onSearchChange={handleSearchChange}
       onSelectNote={(id) => {
+        if (activeNoteId && activeNoteId !== id) {
+          void flushNoteSave(activeNoteId);
+        }
         activeNoteId = id;
         mobileStage = 'editor';
       }}
@@ -344,6 +419,9 @@
     bind:this={cmdPaletteRef}
     notes={allNotes}
     onSelectNote={(id) => {
+      if (activeNoteId && activeNoteId !== id) {
+        void flushNoteSave(activeNoteId);
+      }
       activeNav = 'all';
       activeNoteId = id;
       mobileStage = 'editor';

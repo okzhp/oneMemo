@@ -149,6 +149,10 @@ export const memoApi = {
     const trimmed = name.trim();
     if (!trimmed) throw new Error('文件夹名称不能为空');
     const store = loadFallback();
+    const duplicated = store.folders.some(
+      (f) => f.deleted_at === null && f.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicated) throw new Error('已存在同名文件夹');
     const maxOrder = store.folders.reduce((m, f) => Math.max(m, f.sort_order), 0);
     const folder: Folder = {
       id: uuid(),
@@ -166,10 +170,19 @@ export const memoApi = {
     if (isTauriRuntime()) {
       return invoke<Folder>('rename_folder', { id, name });
     }
+    const trimmed = name.trim();
+    if (!trimmed) throw new Error('文件夹名称不能为空');
     const store = loadFallback();
     const target = store.folders.find((f) => f.id === id && f.deleted_at === null);
     if (!target) throw new Error('未找到指定文件夹');
-    target.name = name.trim();
+    const duplicated = store.folders.some(
+      (f) =>
+        f.deleted_at === null &&
+        f.id !== id &&
+        f.name.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    if (duplicated) throw new Error('已存在同名文件夹');
+    target.name = trimmed;
     target.updated_at = Date.now();
     saveFallback(store);
     return { ...target };
@@ -319,6 +332,11 @@ export const memoApi = {
     }
     const store = loadFallback();
     store.notes = store.notes.filter((n) => n.id !== id);
+    for (const [attId, att] of Object.entries(store.attachments)) {
+      if (att.note_id === id) {
+        delete store.attachments[attId];
+      }
+    }
     saveFallback(store);
   },
 
@@ -327,8 +345,14 @@ export const memoApi = {
       return invoke<number>('empty_trash');
     }
     const store = loadFallback();
+    const trashedIds = new Set(store.notes.filter((n) => n.deleted_at !== null).map((n) => n.id));
     const before = store.notes.length;
     store.notes = store.notes.filter((n) => n.deleted_at === null);
+    for (const [attId, att] of Object.entries(store.attachments)) {
+      if (trashedIds.has(att.note_id)) {
+        delete store.attachments[attId];
+      }
+    }
     saveFallback(store);
     return before - store.notes.length;
   },
@@ -364,5 +388,14 @@ export const memoApi = {
     }
     const store = loadFallback();
     return store.attachments[id] ?? null;
+  },
+
+  async deleteAttachment(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke<void>('delete_attachment', { id });
+    }
+    const store = loadFallback();
+    delete store.attachments[id];
+    saveFallback(store);
   },
 };

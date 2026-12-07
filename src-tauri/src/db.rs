@@ -68,6 +68,11 @@ impl Database {
         self.conn
             .execute_batch(
                 "
+                CREATE TABLE IF NOT EXISTS app_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS folders (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -115,8 +120,22 @@ impl Database {
         Ok(())
     }
 
-    /// 首次启动时注入精简示例数据，直观展示多级标题、待办、表格、加粗/斜体等格式
+    /// 首次启动时注入精简示例数据，并通过 app_meta 记录初始化标记避免清空数据后重复注入
     fn seed_if_empty(&self) -> Result<(), String> {
+        let already_seeded: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'seeded'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query app_meta: {e}"))?;
+
+        if already_seeded.is_some() {
+            return Ok(());
+        }
+
         let folder_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))
@@ -127,6 +146,12 @@ impl Database {
             .map_err(|e| format!("failed to count notes: {e}"))?;
 
         if folder_count > 0 || note_count > 0 {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('seeded', '1')",
+                    [],
+                )
+                .map_err(|e| format!("failed to persist seeded flag: {e}"))?;
             return Ok(());
         }
 
@@ -209,6 +234,13 @@ impl Database {
                 .map_err(|e| format!("failed to seed note: {e}"))?;
             self.upsert_fts(&id, content)?;
         }
+
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('seeded', '1')",
+                [],
+            )
+            .map_err(|e| format!("failed to persist seeded flag: {e}"))?;
 
         Ok(())
     }
@@ -295,6 +327,18 @@ impl Database {
             return Err("文件夹名称不能为空".to_string());
         }
 
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE deleted_at IS NULL AND LOWER(TRIM(name)) = LOWER(?1))",
+                params![trimmed],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to check duplicate folder: {e}"))?;
+        if exists {
+            return Err("已存在同名文件夹".to_string());
+        }
+
         let max_order: i64 = self
             .conn
             .query_row(
@@ -328,6 +372,19 @@ impl Database {
         if trimmed.is_empty() {
             return Err("文件夹名称不能为空".to_string());
         }
+
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE deleted_at IS NULL AND id != ?1 AND LOWER(TRIM(name)) = LOWER(?2))",
+                params![id, trimmed],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to check duplicate folder: {e}"))?;
+        if exists {
+            return Err("已存在同名文件夹".to_string());
+        }
+
         let ts = now_ms();
         let affected = self
             .conn
@@ -670,6 +727,13 @@ impl Database {
             .optional()
             .map_err(|e| format!("failed to get attachment: {e}"))
     }
+
+    pub fn delete_attachment(&self, id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM attachments WHERE id = ?1", params![id])
+            .map_err(|e| format!("failed to delete attachment: {e}"))?;
+        Ok(())
+    }
 }
 
 fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
@@ -792,5 +856,31 @@ mod tests {
             .expect("attachment exists");
         assert_eq!(fetched.data_base64, "iVBORw0KGgo=");
         assert_eq!(fetched.width, Some(320));
+
+        db.delete_attachment(&saved.id).expect("delete attachment");
+        assert!(db.get_attachment(&saved.id).expect("after delete").is_none());
+    }
+
+    #[test]
+    fn test_folder_unique_and_no_reseed() {
+        let db = Database::open_in_memory().expect("open db");
+        let f1 = db.create_folder("灵感库").expect("create folder");
+        assert!(db.create_folder(" 灵感库 ").is_err());
+
+        let f2 = db.create_folder("项目").expect("create second folder");
+        assert!(db.rename_folder(&f2.id, "灵感库").is_err());
+        let renamed = db.rename_folder(&f2.id, "项目归档").expect("rename folder");
+        assert_eq!(renamed.name, "项目归档");
+
+        // 删除后可重新创建同名文件夹
+        db.delete_folder(&f1.id).expect("delete folder");
+        assert!(db.create_folder("灵感库").is_ok());
+
+        // 清空全部数据后再次触发 seed_if_empty 不应重新注入示例数据
+        db.conn.execute("DELETE FROM notes", []).expect("clear notes");
+        db.conn.execute("DELETE FROM folders", []).expect("clear folders");
+        db.seed_if_empty().expect("re-run seed");
+        assert!(db.list_folders().expect("folders").is_empty());
+        assert!(db.list_notes(&NoteQuery::default()).expect("notes").is_empty());
     }
 }
