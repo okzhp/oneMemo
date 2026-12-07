@@ -1,0 +1,28 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Dependencies & Build outputs
+node_modules
+dist
+.svelte-kit
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen/android/.gradle
+src-tauri/gen/android/app/build
+src-tauri/gen/apple/build
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea

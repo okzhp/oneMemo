@@ -1,0 +1,796 @@
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::models::{Attachment, CreateNoteInput, Folder, Note, NoteQuery, SaveAttachmentInput};
+
+/// 废纸篓自动清理周期：30 天（毫秒）
+const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// 获取当前 UTC 毫秒时间戳
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 本地 SQLite 存储引擎（WAL 模式 + FTS5 全文索引）
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// 打开或创建磁盘 SQLite 数据库并执行迁移
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create db directory: {e}"))?;
+        }
+        let conn =
+            Connection::open(path).map_err(|e| format!("failed to open sqlite database: {e}"))?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    /// 内存数据库（供单元测试使用）
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("failed to open in-memory sqlite: {e}"))?;
+        let db = Self { conn };
+        db.init()?;
+        Ok(db)
+    }
+
+    fn init(&self) -> Result<(), String> {
+        // 开启 WAL 模式与外键约束，提升并发读写与断电可靠性
+        self.conn
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA foreign_keys = ON;
+                ",
+            )
+            .map_err(|e| format!("failed to configure sqlite pragmas: {e}"))?;
+
+        self.run_migrations()?;
+        self.purge_expired_trash()?;
+        self.seed_if_empty()?;
+        Ok(())
+    }
+
+    fn run_migrations(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS folders (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    deleted_at INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS notes (
+                    id TEXT PRIMARY KEY,
+                    folder_id TEXT,
+                    content TEXT NOT NULL DEFAULT '',
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL,
+                    deleted_at INTEGER,
+                    FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS attachments (
+                    id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    data_base64 TEXT NOT NULL,
+                    width INTEGER,
+                    height INTEGER,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder_id);
+                CREATE INDEX IF NOT EXISTS idx_notes_deleted ON notes(deleted_at);
+                CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id);
+
+                -- FTS5 索引表，用于英文词元及快速全文检索
+                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                    note_id UNINDEXED,
+                    body,
+                    tokenize = 'unicode61'
+                );
+                ",
+            )
+            .map_err(|e| format!("failed to run database migrations: {e}"))?;
+        Ok(())
+    }
+
+    /// 首次启动时注入精简示例数据，直观展示多级标题、待办、表格、加粗/斜体等格式
+    fn seed_if_empty(&self) -> Result<(), String> {
+        let folder_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))
+            .map_err(|e| format!("failed to count folders: {e}"))?;
+        let note_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+            .map_err(|e| format!("failed to count notes: {e}"))?;
+
+        if folder_count > 0 || note_count > 0 {
+            return Ok(());
+        }
+
+        let ts = now_ms();
+        let f_personal = Uuid::new_v4().to_string();
+        let f_work = Uuid::new_v4().to_string();
+        let f_todo = Uuid::new_v4().to_string();
+
+        for (idx, (id, name)) in [
+            (&f_personal, "个人随记"),
+            (&f_work, "工作灵感"),
+            (&f_todo, "日常清单"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.conn
+                .execute(
+                    "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, NULL)",
+                    params![id, name, (idx as i64) + 1, ts],
+                )
+                .map_err(|e| format!("failed to seed folder: {e}"))?;
+        }
+
+        let welcome_content = "\
+# 欢迎使用 oneMemo
+**oneMemo** 是一款极度轻量、响应迅速的现代备忘录，保留*苹果备忘录*零负担的操作体验，并完整支持多级标题、待办清单、表格、图片与常用文本格式。
+
+## 支持的核心格式
+- [x] 多级标题：大标题（H1）、副标题（H2）、小标题（H3）
+- [x] 行内样式：**加粗**、*斜体*、<u>下划线</u>、~~删除线~~与`等宽代码`
+- [x] 极简待办清单：点击圆圈勾选，回车自动续写下一项
+- [ ] 交互式表格：支持随时增删行与列，单元格内直接编辑
+- [ ] 本地图片插入：支持工具栏选图、剪贴板粘贴或直接拖拽
+
+### 快捷键一览
+| 操作 | 快捷键 | 说明 |
+| --- | --- | --- |
+| 新建备忘录 | Alt + N | 立即创建并聚焦首行标题 |
+| 加粗 / 斜体 / 下划线 | ⌘/Ctrl + B / I / U | 选中文字后实时切换格式 |
+| 命令面板 | ⌘/Ctrl + K | 快速搜索笔记或执行操作 |
+| 置顶切换 | ⌘/Ctrl + P | 将重要备忘固定在列表顶部 |
+
+技术栈（方案 A）：Tauri v2 + Svelte 5 + Rust + SQLite WAL/FTS5，参考：https://v2.tauri.app";
+
+        let shopping_content = "\
+# 周末轻简采购清单
+下午顺路去超市补齐家里常备品
+
+- [x] 浅烘手冲咖啡豆（埃塞俄比亚）
+- [x] 燕麦奶两盒
+- [ ] 新鲜蓝莓与牛油果
+- [ ] 气泡水一箱";
+
+        let spec_content = "\
+# 四端实时同步要点
+所有编辑**优先写入本地 SQLite**，后台异步通过单调递增版本号完成增量同步。
+
+## 同步设计原则
+- 客户端生成 UUID，完全支持离线创建
+- 删除操作统一走 `deleted_at` 软删除标记，防止多端复活
+- 离线编辑冲突自动保留*冲突副本*，确保零数据丢失";
+
+        for (offset, (folder_id, content, pinned)) in [
+            (&f_work, welcome_content, true),
+            (&f_todo, shopping_content, true),
+            (&f_personal, spec_content, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = Uuid::new_v4().to_string();
+            let updated_at = ts - (offset as i64) * 180_000;
+            self.conn
+                .execute(
+                    "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL)",
+                    params![id, folder_id, content, i64::from(*pinned), updated_at],
+                )
+                .map_err(|e| format!("failed to seed note: {e}"))?;
+            self.upsert_fts(&id, content)?;
+        }
+
+        Ok(())
+    }
+
+    /// 清理超过 30 天的软删除记录
+    pub fn purge_expired_trash(&self) -> Result<usize, String> {
+        let cutoff = now_ms() - TRASH_RETENTION_MS;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1")
+            .map_err(|e| format!("failed to query expired trash: {e}"))?;
+
+        let expired_ids: Vec<String> = stmt
+            .query_map(params![cutoff], |row| row.get(0))
+            .map_err(|e| format!("failed to map expired trash: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect expired trash: {e}"))?;
+
+        for id in &expired_ids {
+            self.delete_fts(id)?;
+        }
+
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("failed to purge expired trash: {e}"))?;
+
+        Ok(affected)
+    }
+
+    fn upsert_fts(&self, note_id: &str, content: &str) -> Result<(), String> {
+        self.delete_fts(note_id)?;
+        self.conn
+            .execute(
+                "INSERT INTO notes_fts (note_id, body) VALUES (?1, ?2)",
+                params![note_id, content],
+            )
+            .map_err(|e| format!("failed to update fts index: {e}"))?;
+        Ok(())
+    }
+
+    fn delete_fts(&self, note_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note_id])
+            .map_err(|e| format!("failed to delete fts index: {e}"))?;
+        Ok(())
+    }
+
+    // ---------------- Folders ----------------
+
+    pub fn list_folders(&self) -> Result<Vec<Folder>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, sort_order, updated_at, deleted_at
+                 FROM folders
+                 WHERE deleted_at IS NULL
+                 ORDER BY sort_order ASC, updated_at ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_folders: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Folder {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    sort_order: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    deleted_at: row.get(4)?,
+                })
+            })
+            .map_err(|e| format!("failed to query folders: {e}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect folders: {e}"))
+    }
+
+    pub fn create_folder(&self, name: &str) -> Result<Folder, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+
+        let max_order: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM folders WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to query folder sort order: {e}"))?;
+
+        let folder = Folder {
+            id: Uuid::new_v4().to_string(),
+            name: trimmed.to_string(),
+            sort_order: max_order + 1,
+            updated_at: now_ms(),
+            deleted_at: None,
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![folder.id, folder.name, folder.sort_order, folder.updated_at],
+            )
+            .map_err(|e| format!("failed to insert folder: {e}"))?;
+
+        Ok(folder)
+    }
+
+    pub fn rename_folder(&self, id: &str, name: &str) -> Result<Folder, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE folders SET name = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                params![trimmed, ts, id],
+            )
+            .map_err(|e| format!("failed to rename folder: {e}"))?;
+        if affected == 0 {
+            return Err("未找到指定文件夹".to_string());
+        }
+
+        self.conn
+            .query_row(
+                "SELECT id, name, sort_order, updated_at, deleted_at FROM folders WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Folder {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        sort_order: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        deleted_at: row.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("failed to load renamed folder: {e}"))
+    }
+
+    pub fn delete_folder(&self, id: &str) -> Result<(), String> {
+        let ts = now_ms();
+        // 文件夹内备忘录解除归属（保留在全部备忘录中，避免误删用户内容）
+        self.conn
+            .execute(
+                "UPDATE notes SET folder_id = NULL, version = version + 1, updated_at = ?1 WHERE folder_id = ?2",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to detach notes from folder: {e}"))?;
+
+        // 走软删除标记，保证后续多端同步一致
+        self.conn
+            .execute(
+                "UPDATE folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to soft-delete folder: {e}"))?;
+        Ok(())
+    }
+
+    // ---------------- Notes ----------------
+
+    pub fn list_notes(&self, query: &NoteQuery) -> Result<Vec<Note>, String> {
+        let trashed = query.trashed.unwrap_or(false);
+        let pinned_only = query.pinned_only.unwrap_or(false);
+        let search = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut sql = String::from(
+            "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at
+             FROM notes
+             WHERE ",
+        );
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if trashed {
+            sql.push_str("deleted_at IS NOT NULL");
+        } else {
+            sql.push_str("deleted_at IS NULL");
+            if pinned_only {
+                sql.push_str(" AND is_pinned = 1");
+            }
+            if let Some(folder_id) = &query.folder_id {
+                sql.push_str(" AND folder_id = ?");
+                bind_values.push(rusqlite::types::Value::Text(folder_id.clone()));
+            }
+        }
+
+        // 同时支持 FTS5 前缀匹配与中文子串检索（LIKE），兼顾中英文即时搜索
+        if let Some(term) = search {
+            let escaped_like = format!(
+                "%{}%",
+                term.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            );
+            let fts_query = build_fts_query(term);
+            if let Some(fq) = fts_query {
+                sql.push_str(
+                    " AND (id IN (SELECT note_id FROM notes_fts WHERE notes_fts MATCH ?) OR content LIKE ? ESCAPE '\\')",
+                );
+                bind_values.push(rusqlite::types::Value::Text(fq));
+                bind_values.push(rusqlite::types::Value::Text(escaped_like));
+            } else {
+                sql.push_str(" AND content LIKE ? ESCAPE '\\'");
+                bind_values.push(rusqlite::types::Value::Text(escaped_like));
+            }
+        }
+
+        if trashed {
+            sql.push_str(" ORDER BY deleted_at DESC");
+        } else {
+            sql.push_str(" ORDER BY is_pinned DESC, updated_at DESC");
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("failed to prepare list_notes: {e}"))?;
+
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_values.iter()), map_note_row)
+            .map_err(|e| format!("failed to query notes: {e}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect notes: {e}"))
+    }
+
+    pub fn get_note(&self, id: &str) -> Result<Option<Note>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at
+                 FROM notes WHERE id = ?1",
+                params![id],
+                map_note_row,
+            )
+            .optional()
+            .map_err(|e| format!("failed to get note: {e}"))
+    }
+
+    pub fn create_note(&self, input: &CreateNoteInput) -> Result<Note, String> {
+        let note = Note {
+            id: Uuid::new_v4().to_string(),
+            folder_id: input.folder_id.clone(),
+            content: input.content.clone().unwrap_or_else(|| "# \n".to_string()),
+            is_pinned: input.is_pinned.unwrap_or(false),
+            version: 1,
+            updated_at: now_ms(),
+            deleted_at: None,
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![
+                    note.id,
+                    note.folder_id,
+                    note.content,
+                    i64::from(note.is_pinned),
+                    note.version,
+                    note.updated_at
+                ],
+            )
+            .map_err(|e| format!("failed to insert note: {e}"))?;
+
+        self.upsert_fts(&note.id, &note.content)?;
+        Ok(note)
+    }
+
+    pub fn update_note(&self, id: &str, content: &str) -> Result<Note, String> {
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE notes
+                 SET content = ?1, version = version + 1, updated_at = ?2
+                 WHERE id = ?3 AND deleted_at IS NULL",
+                params![content, ts, id],
+            )
+            .map_err(|e| format!("failed to update note: {e}"))?;
+
+        if affected == 0 {
+            return Err("未找到可编辑的备忘录".to_string());
+        }
+
+        self.upsert_fts(id, content)?;
+        self.get_note(id)?
+            .ok_or_else(|| "更新后未能读取备忘录".to_string())
+    }
+
+    pub fn toggle_pin_note(&self, id: &str) -> Result<Note, String> {
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE notes
+                 SET is_pinned = CASE WHEN is_pinned = 1 THEN 0 ELSE 1 END,
+                     version = version + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to toggle pin: {e}"))?;
+
+        if affected == 0 {
+            return Err("未找到指定备忘录".to_string());
+        }
+
+        self.get_note(id)?
+            .ok_or_else(|| "置顶切换后未能读取备忘录".to_string())
+    }
+
+    pub fn move_note_folder(&self, id: &str, folder_id: Option<&str>) -> Result<Note, String> {
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE notes
+                 SET folder_id = ?1, version = version + 1, updated_at = ?2
+                 WHERE id = ?3 AND deleted_at IS NULL",
+                params![folder_id, ts, id],
+            )
+            .map_err(|e| format!("failed to move note folder: {e}"))?;
+
+        if affected == 0 {
+            return Err("未找到指定备忘录".to_string());
+        }
+
+        self.get_note(id)?
+            .ok_or_else(|| "移动文件夹后未能读取备忘录".to_string())
+    }
+
+    /// 软删除（移入最近删除废纸篓，确保多端同步不会出现数据复活）
+    pub fn soft_delete_note(&self, id: &str) -> Result<(), String> {
+        let ts = now_ms();
+        self.conn
+            .execute(
+                "UPDATE notes
+                 SET deleted_at = ?1, is_pinned = 0, version = version + 1, updated_at = ?1
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to soft-delete note: {e}"))?;
+        Ok(())
+    }
+
+    pub fn restore_note(&self, id: &str) -> Result<Note, String> {
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE notes
+                 SET deleted_at = NULL, version = version + 1, updated_at = ?1
+                 WHERE id = ?2 AND deleted_at IS NOT NULL",
+                params![ts, id],
+            )
+            .map_err(|e| format!("failed to restore note: {e}"))?;
+
+        if affected == 0 {
+            return Err("未找到废纸篓中的指定备忘录".to_string());
+        }
+
+        self.get_note(id)?
+            .ok_or_else(|| "恢复后未能读取备忘录".to_string())
+    }
+
+    pub fn purge_note(&self, id: &str) -> Result<(), String> {
+        self.delete_fts(id)?;
+        self.conn
+            .execute("DELETE FROM notes WHERE id = ?1", params![id])
+            .map_err(|e| format!("failed to purge note: {e}"))?;
+        Ok(())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")
+            .map_err(|e| format!("failed to query trash ids: {e}"))?;
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(|e| format!("failed to map trash ids: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect trash ids: {e}"))?;
+
+        for id in &ids {
+            self.delete_fts(id)?;
+        }
+
+        let affected = self
+            .conn
+            .execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])
+            .map_err(|e| format!("failed to empty trash: {e}"))?;
+        Ok(affected)
+    }
+
+    // ---------------- Attachments (Local Images) ----------------
+
+    pub fn save_attachment(&self, input: &SaveAttachmentInput) -> Result<Attachment, String> {
+        let att = Attachment {
+            id: Uuid::new_v4().to_string(),
+            note_id: input.note_id.clone(),
+            mime_type: input.mime_type.clone(),
+            data_base64: input.data_base64.clone(),
+            width: input.width,
+            height: input.height,
+            created_at: now_ms(),
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO attachments (id, note_id, mime_type, data_base64, width, height, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    att.id,
+                    att.note_id,
+                    att.mime_type,
+                    att.data_base64,
+                    att.width,
+                    att.height,
+                    att.created_at
+                ],
+            )
+            .map_err(|e| format!("failed to save attachment: {e}"))?;
+
+        Ok(att)
+    }
+
+    pub fn get_attachment(&self, id: &str) -> Result<Option<Attachment>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, note_id, mime_type, data_base64, width, height, created_at
+                 FROM attachments WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Attachment {
+                        id: row.get(0)?,
+                        note_id: row.get(1)?,
+                        mime_type: row.get(2)?,
+                        data_base64: row.get(3)?,
+                        width: row.get(4)?,
+                        height: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("failed to get attachment: {e}"))
+    }
+}
+
+fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: row.get(0)?,
+        folder_id: row.get(1)?,
+        content: row.get(2)?,
+        is_pinned: row.get::<_, i64>(3)? != 0,
+        version: row.get(4)?,
+        updated_at: row.get(5)?,
+        deleted_at: row.get(6)?,
+    })
+}
+
+/// 将用户输入安全地转换为 FTS5 前缀查询语句，避免特殊字符引发语法错误
+fn build_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|part| {
+            let cleaned: String = part
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("\"{cleaned}\"*"))
+            }
+        })
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seed_and_crud_lifecycle() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let folders = db.list_folders().expect("list folders");
+        assert_eq!(folders.len(), 3);
+
+        let initial_notes = db.list_notes(&NoteQuery::default()).expect("list notes");
+        assert_eq!(initial_notes.len(), 3);
+
+        let created = db
+            .create_note(&CreateNoteInput {
+                folder_id: Some(folders[0].id.clone()),
+                content: Some("# 测试标题\n包含**加粗**和表格".to_string()),
+                is_pinned: Some(false),
+            })
+            .expect("create note");
+        assert_eq!(created.version, 1);
+
+        let updated = db
+            .update_note(&created.id, "# 更新后的标题\n- [x] 已完成待办")
+            .expect("update note");
+        assert_eq!(updated.version, 2);
+
+        let pinned = db.toggle_pin_note(&created.id).expect("pin note");
+        assert!(pinned.is_pinned);
+        assert_eq!(pinned.version, 3);
+
+        let search_res = db
+            .list_notes(&NoteQuery {
+                search: Some("已完成待办".to_string()),
+                ..Default::default()
+            })
+            .expect("search notes");
+        assert_eq!(search_res.len(), 1);
+        assert_eq!(search_res[0].id, created.id);
+
+        db.soft_delete_note(&created.id).expect("soft delete");
+        let trash = db
+            .list_notes(&NoteQuery {
+                trashed: Some(true),
+                ..Default::default()
+            })
+            .expect("list trash");
+        assert_eq!(trash.len(), 1);
+        assert!(!trash[0].is_pinned);
+
+        let restored = db.restore_note(&created.id).expect("restore");
+        assert!(restored.deleted_at.is_none());
+
+        db.purge_note(&created.id).expect("purge");
+        assert!(db.get_note(&created.id).expect("get purged").is_none());
+    }
+
+    #[test]
+    fn test_attachment_roundtrip() {
+        let db = Database::open_in_memory().expect("open db");
+        let note = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 带图片的笔记".to_string()),
+                is_pinned: None,
+            })
+            .expect("create note");
+
+        let saved = db
+            .save_attachment(&SaveAttachmentInput {
+                note_id: note.id.clone(),
+                mime_type: "image/png".to_string(),
+                data_base64: "iVBORw0KGgo=".to_string(),
+                width: Some(320),
+                height: Some(200),
+            })
+            .expect("save attachment");
+
+        let fetched = db
+            .get_attachment(&saved.id)
+            .expect("get attachment")
+            .expect("attachment exists");
+        assert_eq!(fetched.data_base64, "iVBORw0KGgo=");
+        assert_eq!(fetched.width, Some(320));
+    }
+}

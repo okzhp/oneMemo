@@ -1,0 +1,1090 @@
+<script lang="ts">
+  import { processAndStoreImage, resolveImageSrc } from '../editor/image';
+  import {
+    blocksToMarkdown,
+    extractNoteMeta,
+    markdownToBlocks,
+    nextBlockId,
+    stripHtmlToText,
+  } from '../editor/markdown';
+  import type { EditorBlock, Folder, ImageBlock, Note, TableBlock, TextBlock, TextBlockKind } from '../types';
+  import RichBlock from './RichBlock.svelte';
+
+  interface Props {
+    note: Note | null;
+    folders: Folder[];
+    saveState: 'saved' | 'saving';
+    onChangeContent: (noteId: string, content: string) => void;
+    onMoveFolder: (noteId: string, folderId: string | null) => void;
+    onTogglePin: (noteId: string) => void;
+    onSoftDelete: (noteId: string) => void;
+    onRestore: (noteId: string) => void;
+    onPurge: (noteId: string) => void;
+    onCreateNote: () => void;
+    onBackMobile: () => void;
+    onNotify: (msg: string) => void;
+  }
+
+  let {
+    note,
+    folders,
+    saveState,
+    onChangeContent,
+    onMoveFolder,
+    onTogglePin,
+    onSoftDelete,
+    onRestore,
+    onPurge,
+    onCreateNote,
+    onBackMobile,
+    onNotify,
+  }: Props = $props();
+
+  let blocks = $state<EditorBlock[]>([]);
+  let loadedNoteId = $state<string | null>(null);
+  let domRevision = $state(0);
+  let activeBlockIdx = $state(0);
+  let showFormatBar = $state(false);
+  let dragOver = $state(false);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
+
+  // Image resolution cache map & Lightbox <dialog>
+  let resolvedImages = $state<Record<string, string>>({});
+  let lightboxSrc = $state('');
+  let lightboxAlt = $state('');
+  let lightboxDialogEl = $state<HTMLDialogElement | null>(null);
+  let lightboxPressedOutside = false;
+
+  // Map blockId -> RichBlock component ref for focus control
+  let blockRefs: Record<string, { focus: (pos?: 'start' | 'end') => void } | undefined> = {};
+
+  $effect(() => {
+    if (!note) {
+      loadedNoteId = null;
+      blocks = [];
+      return;
+    }
+    if (note.id !== loadedNoteId) {
+      loadedNoteId = note.id;
+      blocks = markdownToBlocks(note.content);
+      domRevision += 1;
+      activeBlockIdx = 0;
+      hydrateImages(blocks);
+    }
+  });
+
+  function hydrateImages(list: EditorBlock[]): void {
+    for (const blk of list) {
+      if (blk.type === 'image' && !resolvedImages[blk.src]) {
+        void resolveImageSrc(blk.src).then((url) => {
+          if (url) {
+            resolvedImages = { ...resolvedImages, [blk.src]: url };
+          }
+        });
+      }
+    }
+  }
+
+  const isTrash = $derived(Boolean(note?.deleted_at));
+  const meta = $derived(note ? extractNoteMeta(note.content) : null);
+
+  const activeTextBlock = $derived.by((): TextBlock | null => {
+    const blk = blocks[activeBlockIdx];
+    if (blk && blk.type !== 'table' && blk.type !== 'image') {
+      return blk;
+    }
+    return null;
+  });
+
+  function commit(nextBlocks: EditorBlock[], bumpRev = false): void {
+    blocks = nextBlocks;
+    if (bumpRev) domRevision += 1;
+    if (!note || note.deleted_at) return;
+    onChangeContent(note.id, blocksToMarkdown(nextBlocks));
+  }
+
+  function focusBlock(index: number, pos: 'start' | 'end' = 'end'): void {
+    const target = blocks[index];
+    if (!target) return;
+    activeBlockIdx = index;
+    requestAnimationFrame(() => {
+      blockRefs[target.id]?.focus(pos);
+    });
+  }
+
+  function handleTextChange(idx: number, html: string): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    const copy = [...blocks];
+    copy[idx] = { ...blk, html };
+    commit(copy, false);
+  }
+
+  function handleBlockEnter(idx: number, beforeHtml: string, afterHtml: string): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    const copy = [...blocks];
+
+    // 空待办/列表/引用回车自动退出当前列表模式，回归普通正文（苹果备忘录手感）
+    if (
+      (blk.type === 'todo' || blk.type === 'bullet' || blk.type === 'numbered' || blk.type === 'quote') &&
+      stripHtmlToText(beforeHtml).trim() === '' &&
+      stripHtmlToText(afterHtml).trim() === ''
+    ) {
+      copy[idx] = { id: blk.id, type: 'p', html: '' };
+      commit(copy, true);
+      focusBlock(idx, 'start');
+      return;
+    }
+
+    copy[idx] = { ...blk, html: beforeHtml };
+
+    const nextType: TextBlockKind =
+      blk.type === 'todo'
+        ? 'todo'
+        : blk.type === 'bullet'
+          ? 'bullet'
+          : blk.type === 'numbered'
+            ? 'numbered'
+            : 'p';
+
+    const inserted: TextBlock = {
+      id: nextBlockId(),
+      type: nextType,
+      html: afterHtml,
+      ...(nextType === 'todo' ? { checked: false } : {}),
+    };
+
+    copy.splice(idx + 1, 0, inserted);
+    commit(copy, true);
+    focusBlock(idx + 1, 'start');
+  }
+
+  function handleBackspaceAtStart(idx: number): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    const copy = [...blocks];
+
+    // 若是非普通正文块（标题/待办/列表/引用），行首退格先降级为普通正文
+    if (blk.type !== 'p' && !(idx === 0 && blk.type === 'h1')) {
+      copy[idx] = { id: blk.id, type: 'p', html: blk.html };
+      commit(copy, true);
+      focusBlock(idx, 'start');
+      return;
+    }
+
+    if (idx === 0) return;
+    const prev = copy[idx - 1];
+    if (prev.type === 'table' || prev.type === 'image') {
+      if (stripHtmlToText(blk.html).trim() === '') {
+        copy.splice(idx, 1);
+        commit(copy, true);
+      }
+      return;
+    }
+
+    // 合并至上一文本块末尾
+    copy[idx - 1] = { ...prev, html: prev.html + blk.html };
+    copy.splice(idx, 1);
+    commit(copy, true);
+    focusBlock(idx - 1, 'end');
+  }
+
+  function handleNavigate(idx: number, dir: 'up' | 'down'): void {
+    const step = dir === 'up' ? -1 : 1;
+    let cursor = idx + step;
+    while (cursor >= 0 && cursor < blocks.length) {
+      const candidate = blocks[cursor];
+      if (candidate.type !== 'table' && candidate.type !== 'image') {
+        focusBlock(cursor, dir === 'up' ? 'end' : 'start');
+        return;
+      }
+      cursor += step;
+    }
+  }
+
+  function handleTransform(idx: number, kind: TextBlockKind, restHtml: string): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    const copy = [...blocks];
+    copy[idx] = {
+      id: blk.id,
+      type: kind,
+      html: restHtml,
+      ...(kind === 'todo' ? { checked: false } : {}),
+    };
+    commit(copy, true);
+    focusBlock(idx, 'end');
+  }
+
+  function setActiveBlockType(kind: TextBlockKind): void {
+    if (isTrash || !note) return;
+    const idx = Math.min(Math.max(activeBlockIdx, 0), Math.max(blocks.length - 1, 0));
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') {
+      const inserted: TextBlock = {
+        id: nextBlockId(),
+        type: kind,
+        html: '',
+        ...(kind === 'todo' ? { checked: false } : {}),
+      };
+      const copy = [...blocks];
+      copy.splice(idx + 1, 0, inserted);
+      commit(copy, true);
+      focusBlock(idx + 1, 'start');
+      return;
+    }
+
+    const nextKind: TextBlockKind = blk.type === kind && kind !== 'p' ? 'p' : kind;
+    const copy = [...blocks];
+    copy[idx] = {
+      id: blk.id,
+      type: nextKind,
+      html: blk.html,
+      ...(nextKind === 'todo' ? { checked: blk.checked ?? false } : {}),
+    };
+    commit(copy, true);
+    focusBlock(idx, 'end');
+  }
+
+  function applyInlineStyle(cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough' | 'code'): void {
+    if (isTrash) return;
+    if (cmd === 'code') {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+      const range = sel.getRangeAt(0);
+      const code = document.createElement('code');
+      code.textContent = range.toString();
+      range.deleteContents();
+      range.insertNode(code);
+      range.setStartAfter(code);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } else {
+      document.execCommand(cmd);
+    }
+    const activeEl = document.activeElement;
+    if (activeEl instanceof HTMLElement) {
+      activeEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  function toggleTodoChecked(idx: number): void {
+    if (isTrash) return;
+    const blk = blocks[idx];
+    if (!blk || blk.type !== 'todo') return;
+    const copy = [...blocks];
+    copy[idx] = { ...blk, checked: !blk.checked };
+    commit(copy, false);
+  }
+
+  // ---------- Interactive Table Operations ----------
+
+  function insertTable(): void {
+    if (isTrash || !note) return;
+    const idx = Math.min(Math.max(activeBlockIdx, 0), blocks.length - 1);
+    const tableBlock: TableBlock = {
+      id: nextBlockId(),
+      type: 'table',
+      rows: [
+        ['列 1', '列 2', '列 3'],
+        ['', '', ''],
+      ],
+    };
+    const trailingPara: TextBlock = { id: nextBlockId(), type: 'p', html: '' };
+    const copy = [...blocks];
+    copy.splice(idx + 1, 0, tableBlock, trailingPara);
+    commit(copy, true);
+    activeBlockIdx = idx + 1;
+    onNotify('已插入表格，按 Tab 键可在单元格间切换');
+  }
+
+  function updateTableCell(blockIdx: number, rowIdx: number, colIdx: number, html: string): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table') return;
+    const nextRows = blk.rows.map((r, ri) =>
+      ri === rowIdx ? r.map((c, ci) => (ci === colIdx ? html : c)) : r
+    );
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, rows: nextRows };
+    commit(copy, false);
+  }
+
+  function addTableRow(blockIdx: number): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table') return;
+    const cols = blk.rows[0]?.length ?? 2;
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, rows: [...blk.rows, Array.from({ length: cols }, () => '')] };
+    commit(copy, true);
+  }
+
+  function removeTableRow(blockIdx: number): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table' || blk.rows.length <= 1) return;
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, rows: blk.rows.slice(0, -1) };
+    commit(copy, true);
+  }
+
+  function addTableCol(blockIdx: number): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table') return;
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, rows: blk.rows.map((r) => [...r, '']) };
+    commit(copy, true);
+  }
+
+  function removeTableCol(blockIdx: number): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table' || (blk.rows[0]?.length ?? 0) <= 1) return;
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, rows: blk.rows.map((r) => r.slice(0, -1)) };
+    commit(copy, true);
+  }
+
+  function deleteBlock(blockIdx: number): void {
+    const copy = [...blocks];
+    copy.splice(blockIdx, 1);
+    if (copy.length === 0) {
+      copy.push({ id: nextBlockId(), type: 'h1', html: '' });
+    }
+    commit(copy, true);
+  }
+
+  function handleTableCellTab(blockIdx: number, rowIdx: number, colIdx: number, shift: boolean): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'table') return;
+    const totalRows = blk.rows.length;
+    const totalCols = blk.rows[0]?.length ?? 1;
+    let nextR = rowIdx;
+    let nextC = colIdx + (shift ? -1 : 1);
+
+    if (nextC >= totalCols) {
+      nextC = 0;
+      nextR += 1;
+      if (nextR >= totalRows) {
+        addTableRow(blockIdx);
+      }
+    } else if (nextC < 0) {
+      nextR -= 1;
+      nextC = totalCols - 1;
+      if (nextR < 0) return;
+    }
+
+    const cellKey = `${blk.id}_${nextR}_${nextC}`;
+    requestAnimationFrame(() => blockRefs[cellKey]?.focus('end'));
+  }
+
+  // ---------- Local Image Insert (Picker / Paste / Drag & Drop) ----------
+
+  async function insertImageFile(file: File): Promise<void> {
+    if (isTrash || !note) return;
+    if (!file.type.startsWith('image/')) {
+      onNotify('仅支持插入图片文件');
+      return;
+    }
+    try {
+      const saved = await processAndStoreImage(note.id, file);
+      const resolvedUrl = await resolveImageSrc(saved.src);
+      resolvedImages = { ...resolvedImages, [saved.src]: resolvedUrl };
+
+      const imgBlock: ImageBlock = {
+        id: nextBlockId(),
+        type: 'image',
+        src: saved.src,
+        alt: saved.alt,
+        size: 'md',
+      };
+      const trailingPara: TextBlock = { id: nextBlockId(), type: 'p', html: '' };
+      const idx = Math.min(Math.max(activeBlockIdx, 0), blocks.length - 1);
+      const copy = [...blocks];
+      copy.splice(idx + 1, 0, imgBlock, trailingPara);
+      commit(copy, true);
+      focusBlock(idx + 2, 'start');
+      onNotify('图片已压缩并离线保存至本地');
+    } catch {
+      onNotify('图片处理失败，请更换图片重试');
+    }
+  }
+
+  function cycleImageSize(blockIdx: number): void {
+    const blk = blocks[blockIdx];
+    if (!blk || blk.type !== 'image') return;
+    const order: Array<'sm' | 'md' | 'full'> = ['sm', 'md', 'full'];
+    const nextSize = order[(order.indexOf(blk.size) + 1) % order.length];
+    const copy = [...blocks];
+    copy[blockIdx] = { ...blk, size: nextSize };
+    commit(copy, false);
+  }
+
+  function openImageLightbox(src: string, alt: string): void {
+    lightboxSrc = resolvedImages[src] || src;
+    lightboxAlt = alt || '图片预览';
+    lightboxDialogEl?.showModal();
+  }
+
+  function getNumberedOrder(idx: number): number {
+    let count = 1;
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      if (blocks[i].type === 'numbered') count += 1;
+      else break;
+    }
+    return count;
+  }
+
+  function formatFullDate(ts: number): string {
+    const d = new Date(ts);
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${d.toTimeString().slice(0, 5)}`;
+  }
+
+  function blockClassName(type: TextBlockKind): string {
+    switch (type) {
+      case 'h1':
+        return 'block-h1';
+      case 'h2':
+        return 'block-h2';
+      case 'h3':
+        return 'block-h3';
+      case 'quote':
+        return 'block-body block-quote';
+      default:
+        return 'block-body';
+    }
+  }
+
+  function blockPlaceholder(idx: number, type: TextBlockKind): string {
+    if (idx === 0) return '输入标题...';
+    if (type === 'h2') return '副标题';
+    if (type === 'h3') return '小标题';
+    if (type === 'todo') return '待办事项...';
+    if (type === 'quote') return '引用内容...';
+    if (idx === 1 && blocks.length === 2) return '开始输入，支持 # 标题、[] 待办、粘贴/拖拽图片...';
+    return '';
+  }
+
+  function imageWidthClass(size: 'sm' | 'md' | 'full'): string {
+    if (size === 'sm') return 'max-w-[260px]';
+    if (size === 'md') return 'max-w-[460px]';
+    return 'w-full';
+  }
+</script>
+
+<section
+  aria-label="备忘录编辑器"
+  class="flex-1 min-w-0 flex flex-col h-full relative"
+  style="background: var(--m-editor);"
+  ondragover={(e) => {
+    if (!isTrash && note) {
+      e.preventDefault();
+      dragOver = true;
+    }
+  }}
+  ondragleave={() => {
+    dragOver = false;
+  }}
+  ondrop={(e) => {
+    e.preventDefault();
+    dragOver = false;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      for (const f of Array.from(files)) {
+        if (f.type.startsWith('image/')) {
+          void insertImageFile(f);
+        }
+      }
+    }
+  }}
+>
+  <!-- Hidden Image File Picker -->
+  <input
+    bind:this={fileInputEl}
+    type="file"
+    accept="image/*"
+    class="hidden"
+    onchange={(e) => {
+      const input = e.currentTarget as HTMLInputElement;
+      const file = input.files?.[0];
+      if (file) void insertImageFile(file);
+      input.value = '';
+    }}
+  />
+
+  <!-- Top Editor Toolbar (Apple Notes Restrained Aesthetic) -->
+  <header
+    class="h-12 px-3 sm:px-4 flex items-center justify-between gap-2 border-b shrink-0"
+    style="border-color: var(--m-border);"
+  >
+    <div class="flex items-center gap-2 min-w-0">
+      <button
+        type="button"
+        class="md:hidden inline-flex items-center gap-0.5 pr-1.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+        style="color: var(--m-accent);"
+        onclick={onBackMobile}
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <polyline points="15 18 9 12 15 6" />
+        </svg>
+        <span>返回</span>
+      </button>
+
+      {#if note}
+        <select
+          aria-label="选择文件夹"
+          disabled={isTrash}
+          value={note.folder_id ?? ''}
+          class="text-xs px-2 py-1 rounded-md outline-none cursor-pointer max-w-[128px] truncate"
+          style="background: var(--m-hover); color: var(--m-muted);"
+          onchange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value;
+            onMoveFolder(note.id, val || null);
+          }}
+        >
+          <option value="">未分类</option>
+          {#each folders as f (f.id)}
+            <option value={f.id}>{f.name}</option>
+          {/each}
+        </select>
+
+        <span class="hidden lg:inline text-xs truncate" style="color: var(--m-muted);">
+          {isTrash ? '废纸篓只读' : saveState === 'saving' ? '正在保存...' : `v${note.version} · 已落盘`}
+        </span>
+      {/if}
+    </div>
+
+    {#if note && !isTrash}
+      <div class="flex items-center gap-0.5 sm:gap-1">
+        <!-- Aa Format Panel Toggle (Headings, Bold, Italic, Underline, Strike, Code, Lists) -->
+        <button
+          type="button"
+          class="px-2 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+          style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          title="排版格式（多级标题 / 加粗 / 斜体 / 列表）"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => (showFormatBar = !showFormatBar)}
+        >
+          Aa
+        </button>
+
+        <button
+          type="button"
+          class="p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          title="待办清单"
+          aria-label="待办清单"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => setActiveBlockType('todo')}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="color: var(--m-muted);"
+          title="插入表格"
+          aria-label="插入表格"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={insertTable}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="3" y1="10" x2="21" y2="10" />
+            <line x1="3" y1="15" x2="21" y2="15" />
+            <line x1="9" y1="4" x2="9" y2="20" />
+            <line x1="15" y1="4" x2="15" y2="20" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="color: var(--m-muted);"
+          title="插入图片（也可直接粘贴或拖拽图片）"
+          aria-label="插入图片"
+          onclick={() => fileInputEl?.click()}
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <circle cx="8.5" cy="8.5" r="1.5" />
+            <polyline points="21 15 16 10 5 21" />
+          </svg>
+        </button>
+
+        <span class="w-px h-4 mx-1" style="background: var(--m-border);"></span>
+
+        <button
+          type="button"
+          class="p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="background: {note.is_pinned ? 'var(--m-accent-soft)' : 'transparent'}; color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          title="置顶 / 取消置顶 (⌘P)"
+          aria-label="置顶或取消置顶"
+          onclick={() => onTogglePin(note.id)}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <path d="M12 17v5" />
+            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="color: var(--m-muted);"
+          title="移至最近删除"
+          aria-label="移至最近删除"
+          onclick={() => onSoftDelete(note.id)}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <polyline points="3 6 5 6 21 6" />
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+            <path d="M10 11v6M14 11v6" />
+          </svg>
+        </button>
+      </div>
+    {:else if note && isTrash}
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+          style="background: var(--m-accent-soft); color: var(--m-accent);"
+          onclick={() => onRestore(note.id)}
+        >
+          恢复
+        </button>
+        <button
+          type="button"
+          class="px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+          style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
+          onclick={() => onPurge(note.id)}
+        >
+          彻底删除
+        </button>
+      </div>
+    {/if}
+  </header>
+
+  <!-- Progressive Disclosure Apple Notes-style Format Strip (Aa) -->
+  {#if note && !isTrash && showFormatBar}
+    <div
+      class="px-4 py-2 border-b flex items-center gap-1.5 overflow-x-auto thin-scroll shrink-0 text-xs"
+      style="background: var(--m-sidebar); border-color: var(--m-border);"
+    >
+      <!-- Block Heading / Paragraph Levels -->
+      <div class="flex items-center gap-1 pr-2 border-r shrink-0" style="border-color: var(--m-border);">
+        {#each [
+          { kind: 'h1' as const, label: '标题' },
+          { kind: 'h2' as const, label: '副标题' },
+          { kind: 'h3' as const, label: '小标题' },
+          { kind: 'p' as const, label: '正文' },
+        ] as item (item.kind)}
+          <button
+            type="button"
+            class="px-2 py-1 rounded-md transition-colors cursor-pointer"
+            style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'}; font-weight: {item.kind === 'p' ? '400' : '600'};"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => setActiveBlockType(item.kind)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+
+      <!-- Inline Text Formatting -->
+      <div class="flex items-center gap-1 pr-2 border-r shrink-0" style="border-color: var(--m-border);">
+        <button
+          type="button"
+          class="w-7 h-7 rounded-md font-bold cursor-pointer hover:opacity-80"
+          style="background: var(--m-hover); color: var(--m-fg);"
+          title="加粗 (⌘B)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('bold')}
+        >
+          B
+        </button>
+        <button
+          type="button"
+          class="w-7 h-7 rounded-md italic cursor-pointer hover:opacity-80"
+          style="background: var(--m-hover); color: var(--m-fg);"
+          title="斜体 (⌘I)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('italic')}
+        >
+          I
+        </button>
+        <button
+          type="button"
+          class="w-7 h-7 rounded-md underline cursor-pointer hover:opacity-80"
+          style="background: var(--m-hover); color: var(--m-fg);"
+          title="下划线 (⌘U)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('underline')}
+        >
+          U
+        </button>
+        <button
+          type="button"
+          class="w-7 h-7 rounded-md line-through cursor-pointer hover:opacity-80"
+          style="background: var(--m-hover); color: var(--m-fg);"
+          title="删除线 (⌘⇧X)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('strikeThrough')}
+        >
+          S
+        </button>
+        <button
+          type="button"
+          class="px-2 h-7 rounded-md font-mono cursor-pointer hover:opacity-80"
+          style="background: var(--m-hover); color: var(--m-fg);"
+          title="等宽代码 (⌘E)"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('code')}
+        >
+          &lt;/&gt;
+        </button>
+      </div>
+
+      <!-- List & Quote Controls -->
+      <div class="flex items-center gap-1 shrink-0">
+        {#each [
+          { kind: 'bullet' as const, label: '• 列表' },
+          { kind: 'numbered' as const, label: '1. 编号' },
+          { kind: 'quote' as const, label: '❝ 引用' },
+        ] as item (item.kind)}
+          <button
+            type="button"
+            class="px-2 py-1 rounded-md transition-colors cursor-pointer"
+            style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-muted)'};"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => setActiveBlockType(item.kind)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  <!-- Drag Overlay Hint -->
+  {#if dragOver}
+    <div
+      class="absolute inset-3 z-30 rounded-2xl border-2 border-dashed flex items-center justify-center pointer-events-none"
+      style="border-color: var(--m-accent); background: color-mix(in srgb, var(--m-editor) 85%, transparent);"
+    >
+      <span class="text-sm font-medium" style="color: var(--m-accent);">松开鼠标即可插入本地图片</span>
+    </div>
+  {/if}
+
+  <!-- Editor Main Scroll Area -->
+  <div class="flex-1 overflow-y-auto thin-scroll px-5 sm:px-12 py-7">
+    {#if !note}
+      <div class="h-full flex flex-col items-center justify-center text-center py-16">
+        <div
+          class="w-12 h-12 rounded-2xl flex items-center justify-center mb-3"
+          style="background: var(--m-hover); color: var(--m-muted);"
+        >
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+          </svg>
+        </div>
+        <p class="text-sm font-medium mb-1">暂无选中的备忘录</p>
+        <p class="text-xs mb-4" style="color: var(--m-muted);">按 Alt+N 或点击下方按钮快速开始记录</p>
+        <button
+          type="button"
+          class="px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+          style="background: var(--m-accent); color: #ffffff;"
+          onclick={onCreateNote}
+        >
+          新建备忘录
+        </button>
+      </div>
+    {:else}
+      <div class="max-w-[680px] mx-auto w-full">
+        <!-- Apple Notes Date & Word Count Meta -->
+        <div class="text-xs mb-4 flex items-center justify-between" style="color: var(--m-muted);">
+          <span>{isTrash ? '已删除 · ' : ''}{formatFullDate(note.updated_at)}</span>
+          <span class="tabular-nums opacity-80">{meta?.charCount ?? 0} 字</span>
+        </div>
+
+        <!-- Structured Rich Blocks -->
+        <div class="space-y-1.5">
+          {#each blocks as block, idx (block.id)}
+            {#if block.type === 'table'}
+              <!-- Interactive Table Block -->
+              <div
+                class="my-3 rounded-xl border overflow-hidden group"
+                style="border-color: var(--m-border);"
+              >
+                <div class="overflow-x-auto thin-scroll">
+                  <table class="w-full border-collapse text-sm">
+                    <tbody>
+                      {#each block.rows as row, rIdx}
+                        <tr style="background: {rIdx === 0 ? 'var(--m-table-head)' : 'transparent'};">
+                          {#each row as cellHtml, cIdx}
+                            <td
+                              class="border-b border-r last:border-r-0 px-3 py-2 align-top min-w-[100px]"
+                              style="border-color: var(--m-border); font-weight: {rIdx === 0 ? '600' : '400'};"
+                            >
+                              <RichBlock
+                                bind:this={blockRefs[`${block.id}_${rIdx}_${cIdx}`]}
+                                html={cellHtml}
+                                revision={domRevision}
+                                disabled={isTrash}
+                                placeholder={rIdx === 0 ? `列 ${cIdx + 1}` : ''}
+                                className="text-xs leading-relaxed"
+                                onFocus={() => (activeBlockIdx = idx)}
+                                onChange={(nextHtml) => updateTableCell(idx, rIdx, cIdx, nextHtml)}
+                                onTab={(shift) => handleTableCellTab(idx, rIdx, cIdx, shift)}
+                              />
+                            </td>
+                          {/each}
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+
+                {#if !isTrash}
+                  <div
+                    class="px-2.5 py-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+                    style="background: var(--m-sidebar); border-color: var(--m-border); color: var(--m-muted);"
+                  >
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" style="background: var(--m-hover);" onclick={() => addTableRow(idx)}>+ 行</button>
+                      <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" style="background: var(--m-hover);" onclick={() => addTableCol(idx)}>+ 列</button>
+                      {#if block.rows.length > 1}
+                        <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" onclick={() => removeTableRow(idx)}>- 行</button>
+                      {/if}
+                      {#if (block.rows[0]?.length ?? 0) > 1}
+                        <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" onclick={() => removeTableCol(idx)}>- 列</button>
+                      {/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="px-1.5 py-0.5 rounded cursor-pointer"
+                      style="color: var(--m-danger);"
+                      onclick={() => deleteBlock(idx)}
+                    >
+                      删除表格
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {:else if block.type === 'image'}
+              <!-- Local Inline Image Block -->
+              <figure class="my-3 {imageWidthClass(block.size)} group">
+                <div
+                  class="relative rounded-xl overflow-hidden border"
+                  style="border-color: var(--m-border); background: var(--m-hover);"
+                >
+                  {#if resolvedImages[block.src] || !block.src.startsWith('attachment://')}
+                    <button
+                      type="button"
+                      class="block w-full p-0 border-0 bg-transparent cursor-zoom-in"
+                      onclick={() => openImageLightbox(block.src, block.alt)}
+                    >
+                      <img
+                        src={resolvedImages[block.src] || block.src}
+                        alt={block.alt || '备忘录图片'}
+                        class="block w-full h-auto max-h-[460px] object-contain"
+                        loading="lazy"
+                      />
+                    </button>
+                  {:else}
+                    <div class="py-10 text-center text-xs" style="color: var(--m-muted);">正在加载本地图片...</div>
+                  {/if}
+
+                  {#if !isTrash}
+                    <div class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
+                      <button
+                        type="button"
+                        class="px-2 py-1 rounded-md text-xs font-medium cursor-pointer shadow-sm"
+                        style="background: var(--m-card); color: var(--m-fg);"
+                        onclick={() => cycleImageSize(idx)}
+                      >
+                        {block.size === 'sm' ? '小图' : block.size === 'md' ? '适中' : '铺满'}
+                      </button>
+                      <button
+                        type="button"
+                        class="px-2 py-1 rounded-md text-xs font-medium cursor-pointer shadow-sm"
+                        style="background: var(--m-card); color: var(--m-danger);"
+                        onclick={() => deleteBlock(idx)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              </figure>
+            {:else if block.type === 'todo'}
+              <div class="flex items-start gap-2.5 py-0.5">
+                <button
+                  type="button"
+                  disabled={isTrash}
+                  aria-label={block.checked ? '取消完成' : '标记完成'}
+                  class="check-circle {block.checked ? 'checked' : ''}"
+                  onclick={() => toggleTodoChecked(idx)}
+                >
+                  {#if block.checked}
+                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  {/if}
+                </button>
+                <div class="flex-1 min-w-0">
+                  <RichBlock
+                    bind:this={blockRefs[block.id]}
+                    html={block.html}
+                    revision={domRevision}
+                    disabled={isTrash}
+                    placeholder={blockPlaceholder(idx, block.type)}
+                    className="block-body {block.checked ? 'todo-done' : ''}"
+                    onFocus={() => (activeBlockIdx = idx)}
+                    onChange={(h) => handleTextChange(idx, h)}
+                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
+                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
+                    onNavigate={(d) => handleNavigate(idx, d)}
+                    onPasteImage={(f) => void insertImageFile(f)}
+                  />
+                </div>
+              </div>
+            {:else if block.type === 'bullet'}
+              <div class="flex items-start gap-2.5 py-0.5 pl-1">
+                <span class="mt-2 w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--m-muted);"></span>
+                <div class="flex-1 min-w-0">
+                  <RichBlock
+                    bind:this={blockRefs[block.id]}
+                    html={block.html}
+                    revision={domRevision}
+                    disabled={isTrash}
+                    placeholder="列表项..."
+                    className="block-body"
+                    onFocus={() => (activeBlockIdx = idx)}
+                    onChange={(h) => handleTextChange(idx, h)}
+                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
+                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
+                    onNavigate={(d) => handleNavigate(idx, d)}
+                    onPasteImage={(f) => void insertImageFile(f)}
+                  />
+                </div>
+              </div>
+            {:else if block.type === 'numbered'}
+              <div class="flex items-start gap-2 py-0.5 pl-1">
+                <span class="text-xs tabular-nums pt-1 shrink-0 min-w-[18px]" style="color: var(--m-muted);">
+                  {getNumberedOrder(idx)}.
+                </span>
+                <div class="flex-1 min-w-0">
+                  <RichBlock
+                    bind:this={blockRefs[block.id]}
+                    html={block.html}
+                    revision={domRevision}
+                    disabled={isTrash}
+                    placeholder="编号项..."
+                    className="block-body"
+                    onFocus={() => (activeBlockIdx = idx)}
+                    onChange={(h) => handleTextChange(idx, h)}
+                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
+                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
+                    onNavigate={(d) => handleNavigate(idx, d)}
+                    onPasteImage={(f) => void insertImageFile(f)}
+                  />
+                </div>
+              </div>
+            {:else}
+              <RichBlock
+                bind:this={blockRefs[block.id]}
+                html={block.html}
+                revision={domRevision}
+                disabled={isTrash}
+                placeholder={blockPlaceholder(idx, block.type)}
+                className={blockClassName(block.type)}
+                allowMarkdownShortcuts={idx > 0}
+                onFocus={() => (activeBlockIdx = idx)}
+                onChange={(h) => handleTextChange(idx, h)}
+                onEnter={(b, a) => handleBlockEnter(idx, b, a)}
+                onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
+                onNavigate={(d) => handleNavigate(idx, d)}
+                onTransform={(k, r) => handleTransform(idx, k, r)}
+                onPasteImage={(f) => void insertImageFile(f)}
+              />
+            {/if}
+          {/each}
+        </div>
+
+        <!-- Auto-detected URLs bar -->
+        {#if meta && meta.urls.length > 0}
+          <div class="mt-7 pt-4 border-t" style="border-color: var(--m-border);">
+            <div class="text-xs mb-2" style="color: var(--m-muted);">识别到的链接</div>
+            <div class="flex flex-wrap gap-2">
+              {#each meta.urls as url (url)}
+                <a
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-opacity hover:opacity-80 max-w-full"
+                  style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-accent);"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="shrink-0">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                  </svg>
+                  <span class="truncate">{url.replace(/^https?:\/\//, '')}</span>
+                </a>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <!-- Subtle Shortcut Hint Footer -->
+        <div class="mt-12 pt-4 text-xs opacity-60 flex flex-wrap gap-x-4 gap-y-1" style="color: var(--m-muted);">
+          <span># / ## / ### 多级标题</span>
+          <span>[] 待办清单</span>
+          <span>⌘B/I/U 行内样式</span>
+          <span>支持表格与粘贴/拖拽图片</span>
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Native Image Lightbox <dialog> (Modern Web Guidance) -->
+  <dialog
+    bind:this={lightboxDialogEl}
+    closedby="any"
+    aria-label="图片放大预览"
+    class="m-auto rounded-2xl shadow-2xl"
+    onpointerdown={(e) => {
+      if (!('closedBy' in HTMLDialogElement.prototype) && lightboxDialogEl) {
+        const r = lightboxDialogEl.getBoundingClientRect();
+        lightboxPressedOutside =
+          e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      }
+    }}
+    onpointerup={(e) => {
+      if (!('closedBy' in HTMLDialogElement.prototype) && lightboxDialogEl && lightboxPressedOutside) {
+        const r = lightboxDialogEl.getBoundingClientRect();
+        const out = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        if (out) lightboxDialogEl.close();
+      }
+      lightboxPressedOutside = false;
+    }}
+  >
+    <div class="rounded-2xl border overflow-hidden" style="background: var(--m-card); border-color: var(--m-border);">
+      <div class="px-4 py-2.5 border-b flex items-center justify-between text-xs" style="border-color: var(--m-border);">
+        <span class="truncate font-medium">{lightboxAlt}</span>
+        <form method="dialog">
+          <button type="submit" class="px-2 py-0.5 rounded cursor-pointer" style="background: var(--m-hover); color: var(--m-muted);">
+            关闭
+          </button>
+        </form>
+      </div>
+      {#if lightboxSrc}
+        <img src={lightboxSrc} alt={lightboxAlt} class="block max-w-[88vw] max-h-[75vh] object-contain" />
+      {/if}
+    </div>
+  </dialog>
+</section>

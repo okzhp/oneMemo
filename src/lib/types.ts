@@ -1,0 +1,73 @@
+export interface Note {
+  id: string;
+  folder_id: string | null;
+  content: string;
+  is_pinned: boolean;
+  version: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  sort_order: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export interface Attachment {
+  id: string;
+  note_id: string;
+  mime_type: string;
+  data_base64: string;
+  width: number | null;
+  height: number | null;
+  created_at: number;
+}
+
+export interface NoteQuery {
+  folder_id?: string | null;
+  pinned_only?: boolean;
+  trashed?: boolean;
+  search?: string;
+}
+
+export type NavView = 'all' | 'pinned' | 'trash' | string;
+export type ThemePreference = 'system' | 'light' | 'dark';
+
+export type TextBlockKind = 'h1' | 'h2' | 'h3' | 'p' | 'todo' | 'bullet' | 'numbered' | 'quote';
+
+export interface TextBlock {
+  id: string;
+  type: TextBlockKind;
+  html: string;
+  checked?: boolean;
+}
+
+export interface TableBlock {
+  id: string;
+  type: 'table';
+  rows: string[][];
+}
+
+export interface ImageBlock {
+  id: string;
+  type: 'image';
+  src: string;
+  alt: string;
+  size: 'sm' | 'md' | 'full';
+}
+
+export type EditorBlock = TextBlock | TableBlock | ImageBlock;
+
+export interface NoteMeta {
+  title: string;
+  summary: string;
+  totalTodos: number;
+  doneTodos: number;
+  hasTable: boolean;
+  hasImage: boolean;
+  urls: string[];
+  charCount: number;
+}

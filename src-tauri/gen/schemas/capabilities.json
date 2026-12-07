@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for oneMemo main window across desktop and mobile","local":true,"windows":["main"],"permissions":["core:default"]}}
