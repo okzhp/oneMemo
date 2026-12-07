@@ -3,7 +3,6 @@ export type SlashCommandId =
   | 'h1'
   | 'h2'
   | 'h3'
-  | 'p'
   | 'todo'
   | 'bullet'
   | 'numbered'
@@ -45,7 +44,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     command: '/table',
     label: '表格',
     description: '插入交互式表格，支持快捷选择行列数',
-    keywords: ['table', 'tab', 'tbl', 'grid', 'bg', 'biaoge', '表格'],
+    keywords: ['table', 'tab', 'tbl', 'bg', 'biaoge', '表格'],
     hasSubPicker: true,
   },
   {
@@ -53,7 +52,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     command: '/todo',
     label: '待办清单',
     description: '可勾选的任务列表项',
-    keywords: ['todo', 'task', 'check', 'checklist', 'checkbox', 'db', 'daiban', '待办', '清单', '任务'],
+    keywords: ['todo', 'check', 'checklist', 'db', 'daiban', '待办', '清单'],
   },
   {
     id: 'h1',
@@ -88,7 +87,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     command: '/numbered',
     label: '有序列表',
     description: '自动递增编号列表',
-    keywords: ['numbered', 'num', 'ol', 'order', 'bh', 'bianhao', '有序列表', '编号'],
+    keywords: ['numbered', 'num', 'ol', 'bh', 'bianhao', '有序列表', '编号'],
   },
   {
     id: 'quote',
@@ -102,14 +101,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     command: '/image',
     label: '图片',
     description: '选择并离线保存本地图片',
-    keywords: ['image', 'img', 'pic', 'picture', 'photo', 'tp', 'tupian', '图片'],
-  },
-  {
-    id: 'p',
-    command: '/text',
-    label: '正文',
-    description: '普通文本段落',
-    keywords: ['p', 'text', 'para', 'paragraph', 'body', 'zw', 'zhengwen', '正文', '段落'],
+    keywords: ['image', 'img', 'pic', 'tp', 'tupian', '图片'],
   },
 ];
 
@@ -149,7 +141,8 @@ function extractTableQueryAndDims(rawQuery: string): {
 }
 
 /**
- * 按前缀优先、子串次之匹配斜杠快捷命令
+ * 按精确匹配 > 主命令前缀 > 别名/中文前缀 > 中文子串 匹配斜杠快捷命令
+ * 英文/拼音仅做前缀匹配，避免如 `photo` 误匹配 `/to` 等跨词串味
  */
 export function matchSlashCommands(rawQuery: string): SlashMatchResult {
   const { term, dims } = extractTableQueryAndDims(rawQuery);
@@ -157,6 +150,7 @@ export function matchSlashCommands(rawQuery: string): SlashMatchResult {
     return { items: SLASH_COMMANDS, parsedTableDims: null };
   }
 
+  const isAsciiQuery = /^[a-z0-9]+$/i.test(term);
   const scored: Array<{ item: SlashCommandItem; score: number }> = [];
 
   for (const item of SLASH_COMMANDS) {
@@ -164,19 +158,15 @@ export function matchSlashCommands(rawQuery: string): SlashMatchResult {
     const labelLower = item.label.toLowerCase();
     let score = 0;
 
-    if (cmdName === term || item.keywords.includes(term) || labelLower === term) {
+    if (cmdName === term || labelLower === term || item.keywords.includes(term)) {
       score = 100;
+    } else if (cmdName.startsWith(term)) {
+      score = 90;
+    } else if (labelLower.startsWith(term) || item.keywords.some((kw) => kw.startsWith(term))) {
+      score = 75;
     } else if (
-      cmdName.startsWith(term) ||
-      item.keywords.some((kw) => kw.startsWith(term)) ||
-      labelLower.startsWith(term)
-    ) {
-      score = 80;
-    } else if (
-      cmdName.includes(term) ||
-      item.keywords.some((kw) => kw.includes(term)) ||
-      labelLower.includes(term) ||
-      item.description.toLowerCase().includes(term)
+      !isAsciiQuery &&
+      (labelLower.includes(term) || item.keywords.some((kw) => kw.includes(term)))
     ) {
       score = 50;
     }

@@ -1186,27 +1186,34 @@
         <div class="space-y-1.5">
           {#each blocks as block, idx (block.id)}
             {#if block.type === 'table'}
-              <!-- Interactive Table Block -->
-              <div
-                class="my-3 rounded-xl border overflow-hidden group"
-                style="border-color: var(--m-border);"
-              >
+              <!-- Interactive Table Block (Minimalist Horizontal Style) -->
+              <div class="my-3.5 group">
                 <div class="overflow-x-auto thin-scroll">
                   <table class="w-full border-collapse text-sm">
                     <tbody>
                       {#each block.rows as row, rIdx}
-                        <tr style="background: {rIdx === 0 ? 'var(--m-table-head)' : 'transparent'};">
+                        {@const isHeader = rIdx === 0}
+                        {@const isLastRow = rIdx === block.rows.length - 1}
+                        <tr>
                           {#each row as cellHtml, cIdx}
                             <td
-                              class="border-b border-r last:border-r-0 px-3 py-2 align-top min-w-[100px]"
-                              style="border-color: var(--m-border); font-weight: {rIdx === 0 ? '600' : '400'};"
+                              class="px-2.5 align-top min-w-[96px] {isHeader ? 'py-2' : 'py-2.5'}"
+                              style="
+                                border-bottom: {isHeader
+                                  ? '1.5px solid var(--m-border)'
+                                  : isLastRow
+                                    ? 'none'
+                                    : '1px solid color-mix(in srgb, var(--m-border) 70%, transparent)'};
+                                font-weight: {isHeader ? '600' : '400'};
+                                color: {isHeader ? 'var(--m-muted)' : 'var(--m-fg)'};
+                              "
                             >
                               <RichBlock
                                 bind:this={blockRefs[`${block.id}_${rIdx}_${cIdx}`]}
                                 html={cellHtml}
                                 revision={domRevision}
                                 disabled={isTrash}
-                                placeholder={rIdx === 0 ? `列 ${cIdx + 1}` : ''}
+                                placeholder={isHeader ? `列 ${cIdx + 1}` : ''}
                                 className="text-xs leading-relaxed"
                                 onFocus={() => (activeBlockIdx = idx)}
                                 onChange={(nextHtml) => updateTableCell(idx, rIdx, cIdx, nextHtml)}
@@ -1220,29 +1227,67 @@
                   </table>
                 </div>
 
+                <!-- Hidden by default; reveals smoothly on hover or while editing a cell -->
                 {#if !isTrash}
                   <div
-                    class="px-2.5 py-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
-                    style="background: var(--m-sidebar); border-color: var(--m-border); color: var(--m-muted);"
+                    class="grid grid-rows-[0fr] opacity-0 pointer-events-none transition-[grid-template-rows,opacity] duration-150 group-hover:grid-rows-[1fr] group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:grid-rows-[1fr] group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
                   >
-                    <div class="flex items-center gap-1.5">
-                      <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" style="background: var(--m-hover);" onclick={() => addTableRow(idx)}>+ 行</button>
-                      <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" style="background: var(--m-hover);" onclick={() => addTableCol(idx)}>+ 列</button>
-                      {#if block.rows.length > 1}
-                        <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" onclick={() => removeTableRow(idx)}>- 行</button>
-                      {/if}
-                      {#if (block.rows[0]?.length ?? 0) > 1}
-                        <button type="button" class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80" onclick={() => removeTableCol(idx)}>- 列</button>
-                      {/if}
+                    <div class="overflow-hidden">
+                      <div
+                        class="pt-2 mt-1 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+                        style="border-color: color-mix(in srgb, var(--m-border) 65%, transparent); color: var(--m-muted);"
+                      >
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80"
+                            style="background: var(--m-hover);"
+                            onmousedown={(e) => e.preventDefault()}
+                            onclick={() => addTableRow(idx)}
+                          >
+                            + 行
+                          </button>
+                          <button
+                            type="button"
+                            class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80"
+                            style="background: var(--m-hover);"
+                            onmousedown={(e) => e.preventDefault()}
+                            onclick={() => addTableCol(idx)}
+                          >
+                            + 列
+                          </button>
+                          {#if block.rows.length > 1}
+                            <button
+                              type="button"
+                              class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80"
+                              onmousedown={(e) => e.preventDefault()}
+                              onclick={() => removeTableRow(idx)}
+                            >
+                              - 行
+                            </button>
+                          {/if}
+                          {#if (block.rows[0]?.length ?? 0) > 1}
+                            <button
+                              type="button"
+                              class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80"
+                              onmousedown={(e) => e.preventDefault()}
+                              onclick={() => removeTableCol(idx)}
+                            >
+                              - 列
+                            </button>
+                          {/if}
+                        </div>
+                        <button
+                          type="button"
+                          class="px-1.5 py-0.5 rounded cursor-pointer hover:opacity-80"
+                          style="color: var(--m-danger);"
+                          onmousedown={(e) => e.preventDefault()}
+                          onclick={() => deleteBlock(idx)}
+                        >
+                          删除表格
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      class="px-1.5 py-0.5 rounded cursor-pointer"
-                      style="color: var(--m-danger);"
-                      onclick={() => deleteBlock(idx)}
-                    >
-                      删除表格
-                    </button>
                   </div>
                 {/if}
               </div>

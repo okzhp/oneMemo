@@ -225,14 +225,12 @@
                   <span class="font-mono text-[11px]">1.</span>
                 {:else if item.id === 'quote'}
                   <span class="text-sm leading-none">“</span>
-                {:else if item.id === 'image'}
+                {:else}
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="18" height="18" rx="2" />
                     <circle cx="8.5" cy="8.5" r="1.5" />
                     <polyline points="21 15 16 10 5 21" />
                   </svg>
-                {:else}
-                  <span class="text-xs">T</span>
                 {/if}
               </span>
 
