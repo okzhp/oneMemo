@@ -192,7 +192,7 @@
 {/if}
 
 <aside
-  class="fixed md:relative inset-y-0 left-0 z-40 w-[224px] shrink-0 flex flex-col border-r transition-transform duration-200 {mobileOpen
+  class="fixed md:relative inset-y-0 left-0 z-40 h-full w-[224px] shrink-0 flex flex-col border-r transition-transform duration-200 {mobileOpen
     ? 'translate-x-0'
     : '-translate-x-full md:translate-x-0'}"
   style="background: var(--m-sidebar); border-color: var(--m-border);"

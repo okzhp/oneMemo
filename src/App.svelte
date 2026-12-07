@@ -327,7 +327,15 @@
   });
 </script>
 
-<div class="safe-area-shell w-screen flex overflow-hidden relative" style="background: var(--m-bg); color: var(--m-fg);">
+<div
+  class="safe-area-shell h-full w-full flex overflow-hidden relative"
+  style="
+    height: 100dvh;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+    background: var(--m-bg);
+    color: var(--m-fg);
+  "
+>
   {#if sidebarDesktopOpen || mobileSidebarOpen}
     <Sidebar
       {folders}
