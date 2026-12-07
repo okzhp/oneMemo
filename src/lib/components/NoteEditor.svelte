@@ -7,8 +7,16 @@
     nextBlockId,
     stripHtmlToText,
   } from '../editor/markdown';
+  import {
+    clampTableDims,
+    matchSlashCommands,
+    type SlashCommandItem,
+    type SlashTriggerPayload,
+  } from '../editor/slashCommands';
   import type { EditorBlock, Folder, ImageBlock, Note, TableBlock, TextBlock, TextBlockKind } from '../types';
   import RichBlock from './RichBlock.svelte';
+  import SlashMenu from './SlashMenu.svelte';
+  import TableSizeGrid from './TableSizeGrid.svelte';
 
   interface Props {
     note: Note | null;
@@ -55,13 +63,44 @@
   let lightboxDialogEl = $state<HTMLDialogElement | null>(null);
   let lightboxPressedOutside = false;
 
-  // Map blockId -> RichBlock component ref for focus control
-  let blockRefs: Record<string, { focus: (pos?: 'start' | 'end') => void } | undefined> = {};
+  // Slash command menu state
+  let slashOpen = $state(false);
+  let slashMode = $state<'list' | 'table-size'>('list');
+  let slashBlockIdx = $state(-1);
+  let slashQuery = $state('');
+  let slashActiveIndex = $state(0);
+  let slashAnchor = $state({ x: 24, y: 80, top: 60 });
+  let slashTableRows = $state(3);
+  let slashTableCols = $state(3);
+
+  // Toolbar table size picker popover state
+  let toolbarTableOpen = $state(false);
+  let toolbarTableRows = $state(3);
+  let toolbarTableCols = $state(3);
+  let toolbarTableBtnEl = $state<HTMLButtonElement | null>(null);
+  let toolbarTablePopoverEl = $state<HTMLDivElement | null>(null);
+  let toolbarTableFbLeft = $state(16);
+  let toolbarTableFbTop = $state(52);
+
+  // Map blockId -> RichBlock component ref for focus & slash token control
+  let blockRefs: Record<
+    string,
+    { focus: (pos?: 'start' | 'end') => void; consumeSlashToken?: () => string } | undefined
+  > = {};
+
+  const slashMatch = $derived(matchSlashCommands(slashQuery));
+  const slashItems = $derived(slashMatch.items);
+  const slashParsedDims = $derived(slashMatch.parsedTableDims);
+
+  const supportsPopover =
+    typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
 
   $effect(() => {
     if (!note) {
       loadedNoteId = null;
       blocks = [];
+      closeSlashMenu();
+      closeToolbarTablePicker();
       return;
     }
     if (note.id !== loadedNoteId) {
@@ -69,8 +108,55 @@
       blocks = markdownToBlocks(note.content);
       domRevision += 1;
       activeBlockIdx = 0;
+      closeSlashMenu();
+      closeToolbarTablePicker();
       hydrateImages(blocks);
     }
+  });
+
+  $effect(() => {
+    if (!toolbarTableOpen) return;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        toolbarTablePopoverEl &&
+        !toolbarTablePopoverEl.contains(target) &&
+        toolbarTableBtnEl &&
+        !toolbarTableBtnEl.contains(target)
+      ) {
+        closeToolbarTablePicker();
+      }
+    };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeToolbarTablePicker();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        toolbarTableRows = clampTableDims(toolbarTableRows - 1, toolbarTableCols).rows;
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        toolbarTableRows = clampTableDims(toolbarTableRows + 1, toolbarTableCols).rows;
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        toolbarTableCols = clampTableDims(toolbarTableRows, toolbarTableCols - 1).cols;
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        toolbarTableCols = clampTableDims(toolbarTableRows, toolbarTableCols + 1).cols;
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const r = toolbarTableRows;
+        const c = toolbarTableCols;
+        closeToolbarTablePicker();
+        insertTable(r, c);
+      }
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
   });
 
   function hydrateImages(list: EditorBlock[]): void {
@@ -279,25 +365,272 @@
     commit(copy, false);
   }
 
-  // ---------- Interactive Table Operations ----------
+  // ---------- Slash Command & Interactive Table Operations ----------
 
-  function insertTable(): void {
-    if (isTrash || !note) return;
-    const idx = Math.min(Math.max(activeBlockIdx, 0), blocks.length - 1);
-    const tableBlock: TableBlock = {
+  function closeSlashMenu(): void {
+    slashOpen = false;
+    slashMode = 'list';
+    slashBlockIdx = -1;
+    slashQuery = '';
+    slashActiveIndex = 0;
+  }
+
+  function openSlashTablePicker(): void {
+    slashMode = 'table-size';
+    if (slashParsedDims) {
+      slashTableRows = slashParsedDims.rows;
+      slashTableCols = slashParsedDims.cols;
+    } else {
+      slashTableRows = 3;
+      slashTableCols = 3;
+    }
+  }
+
+  function handleSlashChange(idx: number, payload: SlashTriggerPayload | null): void {
+    if (isTrash || !note) {
+      closeSlashMenu();
+      return;
+    }
+    if (!payload) {
+      if (slashOpen && slashBlockIdx === idx) {
+        closeSlashMenu();
+      }
+      return;
+    }
+    const queryChanged = payload.query !== slashQuery || slashBlockIdx !== idx;
+    slashBlockIdx = idx;
+    slashQuery = payload.query;
+    slashAnchor = payload.rect;
+    slashOpen = true;
+    if (queryChanged) {
+      slashMode = 'list';
+      slashActiveIndex = 0;
+      const parsed = matchSlashCommands(payload.query).parsedTableDims;
+      if (parsed) {
+        slashTableRows = parsed.rows;
+        slashTableCols = parsed.cols;
+      }
+    }
+  }
+
+  function handleSlashKeyDown(idx: number, e: KeyboardEvent): boolean {
+    if (!slashOpen || slashBlockIdx !== idx) return false;
+
+    if (slashMode === 'table-size') {
+      if (e.key === 'ArrowUp') {
+        slashTableRows = clampTableDims(slashTableRows - 1, slashTableCols).rows;
+        return true;
+      }
+      if (e.key === 'ArrowDown') {
+        slashTableRows = clampTableDims(slashTableRows + 1, slashTableCols).rows;
+        return true;
+      }
+      if (e.key === 'ArrowLeft') {
+        slashTableCols = clampTableDims(slashTableRows, slashTableCols - 1).cols;
+        return true;
+      }
+      if (e.key === 'ArrowRight') {
+        slashTableCols = clampTableDims(slashTableRows, slashTableCols + 1).cols;
+        return true;
+      }
+      if (e.key === 'Enter') {
+        confirmSlashTable(slashTableRows, slashTableCols);
+        return true;
+      }
+      if (e.key === 'Tab') {
+        return true;
+      }
+      if (e.key === 'Escape' || e.key === 'Backspace') {
+        slashMode = 'list';
+        return true;
+      }
+      return false;
+    }
+
+    if (e.key === 'Escape') {
+      closeSlashMenu();
+      return true;
+    }
+
+    if (slashItems.length === 0) return false;
+
+    if (e.key === 'ArrowDown') {
+      slashActiveIndex = (slashActiveIndex + 1) % slashItems.length;
+      return true;
+    }
+    if (e.key === 'ArrowUp') {
+      slashActiveIndex = (slashActiveIndex - 1 + slashItems.length) % slashItems.length;
+      return true;
+    }
+    if (e.key === 'ArrowRight') {
+      const current = slashItems[slashActiveIndex] ?? slashItems[0];
+      if (current?.id === 'table' && !slashParsedDims) {
+        openSlashTablePicker();
+        return true;
+      }
+      return false;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      const chosen = slashItems[slashActiveIndex] ?? slashItems[0];
+      if (chosen) {
+        handleSelectSlashCommand(chosen);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function handleSelectSlashCommand(item: SlashCommandItem): void {
+    if (isTrash || !note) {
+      closeSlashMenu();
+      return;
+    }
+
+    if (item.id === 'table') {
+      if (slashParsedDims) {
+        confirmSlashTable(slashParsedDims.rows, slashParsedDims.cols);
+      } else {
+        openSlashTablePicker();
+      }
+      return;
+    }
+
+    const idx = slashBlockIdx;
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') {
+      closeSlashMenu();
+      return;
+    }
+
+    const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
+    closeSlashMenu();
+
+    if (item.id === 'image') {
+      const copy = [...blocks];
+      copy[idx] = { ...blk, html: cleanedHtml };
+      commit(copy, true);
+      activeBlockIdx = idx;
+      fileInputEl?.click();
+      return;
+    }
+
+    const targetKind: TextBlockKind = item.id;
+    const copy = [...blocks];
+    copy[idx] = {
+      id: blk.id,
+      type: targetKind,
+      html: cleanedHtml,
+      ...(targetKind === 'todo' ? { checked: false } : {}),
+    };
+    commit(copy, true);
+    focusBlock(idx, 'end');
+  }
+
+  function confirmSlashTable(rows: number, cols: number): void {
+    const idx = slashBlockIdx;
+    const blk = blocks[idx];
+    if (!blk || blk.type === 'table' || blk.type === 'image') {
+      closeSlashMenu();
+      insertTable(rows, cols);
+      return;
+    }
+
+    const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
+    const isRemainingEmpty = stripHtmlToText(cleanedHtml).trim() === '';
+    closeSlashMenu();
+
+    const { rows: safeRows, cols: safeCols } = clampTableDims(rows, cols);
+    const tableBlock = buildTableBlock(safeRows, safeCols);
+    const trailingPara: TextBlock = { id: nextBlockId(), type: 'p', html: '' };
+    const copy = [...blocks];
+
+    let insertedTableIdx = idx;
+    if (isRemainingEmpty && idx > 0) {
+      copy.splice(idx, 1, tableBlock, trailingPara);
+      insertedTableIdx = idx;
+    } else {
+      copy[idx] = { ...blk, html: cleanedHtml };
+      copy.splice(idx + 1, 0, tableBlock, trailingPara);
+      insertedTableIdx = idx + 1;
+    }
+
+    commit(copy, true);
+    activeBlockIdx = insertedTableIdx;
+    requestAnimationFrame(() => {
+      blockRefs[`${tableBlock.id}_0_0`]?.focus('end');
+    });
+    onNotify(`已插入 ${safeRows} 行 × ${safeCols} 列表格，按 Tab 键切换单元格`);
+  }
+
+  function buildTableBlock(rows: number, cols: number): TableBlock {
+    const headerRow = Array.from({ length: cols }, (_, c) => `列 ${c + 1}`);
+    const bodyRows = Array.from({ length: Math.max(0, rows - 1) }, () =>
+      Array.from({ length: cols }, () => '')
+    );
+    return {
       id: nextBlockId(),
       type: 'table',
-      rows: [
-        ['列 1', '列 2', '列 3'],
-        ['', '', ''],
-      ],
+      rows: [headerRow, ...bodyRows],
     };
+  }
+
+  function toggleToolbarTablePicker(): void {
+    if (isTrash || !note) return;
+    if (toolbarTableOpen) {
+      closeToolbarTablePicker();
+      return;
+    }
+    closeSlashMenu();
+    toolbarTableRows = 3;
+    toolbarTableCols = 3;
+    if (toolbarTableBtnEl && typeof window !== 'undefined') {
+      const rect = toolbarTableBtnEl.getBoundingClientRect();
+      const panelWidth = 236;
+      toolbarTableFbLeft = Math.max(
+        10,
+        Math.min(rect.right - panelWidth, window.innerWidth - panelWidth - 10)
+      );
+      toolbarTableFbTop = Math.round(rect.bottom + 6);
+    }
+    toolbarTableOpen = true;
+    if (toolbarTablePopoverEl && supportsPopover) {
+      try {
+        if (!toolbarTablePopoverEl.matches(':popover-open')) {
+          toolbarTablePopoverEl.showPopover();
+        }
+      } catch {
+        // Ignore if already open
+      }
+    }
+  }
+
+  function closeToolbarTablePicker(): void {
+    toolbarTableOpen = false;
+    if (toolbarTablePopoverEl && supportsPopover) {
+      try {
+        if (toolbarTablePopoverEl.matches(':popover-open')) {
+          toolbarTablePopoverEl.hidePopover();
+        }
+      } catch {
+        // Ignore if already closed
+      }
+    }
+  }
+
+  function insertTable(rows = 2, cols = 3): void {
+    if (isTrash || !note) return;
+    const { rows: safeRows, cols: safeCols } = clampTableDims(rows, cols);
+    const idx = Math.min(Math.max(activeBlockIdx, 0), Math.max(blocks.length - 1, 0));
+    const tableBlock = buildTableBlock(safeRows, safeCols);
     const trailingPara: TextBlock = { id: nextBlockId(), type: 'p', html: '' };
     const copy = [...blocks];
     copy.splice(idx + 1, 0, tableBlock, trailingPara);
     commit(copy, true);
     activeBlockIdx = idx + 1;
-    onNotify('已插入表格，按 Tab 键可在单元格间切换');
+    requestAnimationFrame(() => {
+      blockRefs[`${tableBlock.id}_0_0`]?.focus('end');
+    });
+    onNotify(`已插入 ${safeRows} 行 × ${safeCols} 列表格，按 Tab 键切换单元格`);
   }
 
   function updateTableCell(blockIdx: number, rowIdx: number, colIdx: number, html: string): void {
@@ -460,7 +793,7 @@
     if (type === 'h3') return '小标题';
     if (type === 'todo') return '待办事项...';
     if (type === 'quote') return '引用内容...';
-    if (idx === 1 && blocks.length === 2) return '开始输入，支持 # 标题、[] 待办、粘贴/拖拽图片...';
+    if (idx === 1 && blocks.length === 2) return '开始输入，键入 / 快捷插入表格与格式，支持 # 标题、[] 待办、粘贴图片...';
     return '';
   }
 
@@ -583,13 +916,15 @@
         </button>
 
         <button
+          bind:this={toolbarTableBtnEl}
           type="button"
-          class="p-1.5 rounded-lg transition-colors cursor-pointer"
-          style="color: var(--m-muted);"
-          title="插入表格"
+          class="toolbar-table-anchor p-1.5 rounded-lg transition-colors cursor-pointer"
+          style="background: {toolbarTableOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {toolbarTableOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          title="插入表格（选择行列数，或输入 /table）"
           aria-label="插入表格"
+          aria-expanded={toolbarTableOpen}
           onmousedown={(e) => e.preventDefault()}
-          onclick={insertTable}
+          onclick={toggleToolbarTablePicker}
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -599,6 +934,37 @@
             <line x1="15" y1="4" x2="15" y2="20" />
           </svg>
         </button>
+
+        <!-- Viewport-aware Toolbar Table Size Picker Popover -->
+        <div
+          bind:this={toolbarTablePopoverEl}
+          popover="manual"
+          role="dialog"
+          tabindex="-1"
+          aria-label="选择插入表格的行列数"
+          class="toolbar-table-popover rounded-2xl border shadow-xl overflow-hidden"
+          class:toolbar-table-popover-open={toolbarTableOpen}
+          style="
+            --table-fb-left: {toolbarTableFbLeft}px;
+            --table-fb-top: {toolbarTableFbTop}px;
+            background: var(--m-card);
+            border-color: var(--m-border);
+          "
+          onmousedown={(e) => e.preventDefault()}
+        >
+          <TableSizeGrid
+            rows={toolbarTableRows}
+            cols={toolbarTableCols}
+            onHoverChange={(r, c) => {
+              toolbarTableRows = r;
+              toolbarTableCols = c;
+            }}
+            onSelect={(r, c) => {
+              closeToolbarTablePicker();
+              insertTable(r, c);
+            }}
+          />
+        </div>
 
         <button
           type="button"
@@ -780,7 +1146,12 @@
   {/if}
 
   <!-- Editor Main Scroll Area -->
-  <div class="flex-1 overflow-y-auto thin-scroll px-5 sm:px-12 py-7">
+  <div
+    class="flex-1 overflow-y-auto thin-scroll px-5 sm:px-12 py-7"
+    onscroll={() => {
+      if (slashOpen) closeSlashMenu();
+    }}
+  >
     {#if !note}
       <div class="h-full flex flex-col items-center justify-center text-center py-16">
         <div
@@ -944,12 +1315,15 @@
                     disabled={isTrash}
                     placeholder={blockPlaceholder(idx, block.type)}
                     className="block-body {block.checked ? 'todo-done' : ''}"
+                    allowSlashMenu={!isTrash}
                     onFocus={() => (activeBlockIdx = idx)}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onSlashChange={(p) => handleSlashChange(idx, p)}
+                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
                 </div>
               </div>
@@ -964,12 +1338,15 @@
                     disabled={isTrash}
                     placeholder="列表项..."
                     className="block-body"
+                    allowSlashMenu={!isTrash}
                     onFocus={() => (activeBlockIdx = idx)}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onSlashChange={(p) => handleSlashChange(idx, p)}
+                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
                 </div>
               </div>
@@ -986,12 +1363,15 @@
                     disabled={isTrash}
                     placeholder="编号项..."
                     className="block-body"
+                    allowSlashMenu={!isTrash}
                     onFocus={() => (activeBlockIdx = idx)}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                     onNavigate={(d) => handleNavigate(idx, d)}
                     onPasteImage={(f) => void insertImageFile(f)}
+                    onSlashChange={(p) => handleSlashChange(idx, p)}
+                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
                   />
                 </div>
               </div>
@@ -1004,6 +1384,7 @@
                 placeholder={blockPlaceholder(idx, block.type)}
                 className={blockClassName(block.type)}
                 allowMarkdownShortcuts={idx > 0}
+                allowSlashMenu={!isTrash}
                 onFocus={() => (activeBlockIdx = idx)}
                 onChange={(h) => handleTextChange(idx, h)}
                 onEnter={(b, a) => handleBlockEnter(idx, b, a)}
@@ -1011,6 +1392,8 @@
                 onNavigate={(d) => handleNavigate(idx, d)}
                 onTransform={(k, r) => handleTransform(idx, k, r)}
                 onPasteImage={(f) => void insertImageFile(f)}
+                onSlashChange={(p) => handleSlashChange(idx, p)}
+                onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
               />
             {/if}
           {/each}
@@ -1042,14 +1425,37 @@
 
         <!-- Subtle Shortcut Hint Footer -->
         <div class="mt-12 pt-4 text-xs opacity-60 flex flex-wrap gap-x-4 gap-y-1" style="color: var(--m-muted);">
+          <span>/ 快捷插入表格与格式</span>
+          <span>/table 3x4 指定行列</span>
           <span># / ## / ### 多级标题</span>
           <span>[] 待办清单</span>
           <span>⌘B/I/U 行内样式</span>
-          <span>支持表格与粘贴/拖拽图片</span>
         </div>
       </div>
     {/if}
   </div>
+
+  <!-- Slash Command Popover (Caret-anchored) -->
+  <SlashMenu
+    open={slashOpen && Boolean(note) && !isTrash}
+    mode={slashMode}
+    query={slashQuery}
+    items={slashItems}
+    activeIndex={slashActiveIndex}
+    parsedTableDims={slashParsedDims}
+    tableRows={slashTableRows}
+    tableCols={slashTableCols}
+    anchorPos={slashAnchor}
+    onHoverIndex={(i) => (slashActiveIndex = i)}
+    onSelectCommand={handleSelectSlashCommand}
+    onHoverTableSize={(r, c) => {
+      slashTableRows = r;
+      slashTableCols = c;
+    }}
+    onSelectTableSize={confirmSlashTable}
+    onBackToList={() => (slashMode = 'list')}
+    onClose={closeSlashMenu}
+  />
 
   <!-- Native Image Lightbox <dialog> (Modern Web Guidance) -->
   <dialog

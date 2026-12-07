@@ -1,5 +1,6 @@
 <script lang="ts">
   import { sanitizeInlineHtml } from '../editor/markdown';
+  import type { SlashTriggerPayload } from '../editor/slashCommands';
   import type { TextBlockKind } from '../types';
 
   interface Props {
@@ -9,6 +10,7 @@
     disabled?: boolean;
     className?: string;
     allowMarkdownShortcuts?: boolean;
+    allowSlashMenu?: boolean;
     onChange: (html: string) => void;
     onFocus?: () => void;
     onEnter?: (beforeHtml: string, afterHtml: string) => void;
@@ -17,6 +19,8 @@
     onTransform?: (kind: TextBlockKind, restHtml: string) => void;
     onPasteImage?: (file: File) => void;
     onTab?: (shift: boolean) => void;
+    onSlashChange?: (payload: SlashTriggerPayload | null) => void;
+    onSlashKeyDown?: (e: KeyboardEvent) => boolean;
   }
 
   let {
@@ -26,6 +30,7 @@
     disabled = false,
     className = '',
     allowMarkdownShortcuts = false,
+    allowSlashMenu = false,
     onChange,
     onFocus,
     onEnter,
@@ -34,12 +39,15 @@
     onTransform,
     onPasteImage,
     onTab,
+    onSlashChange,
+    onSlashKeyDown,
   }: Props = $props();
 
   let el = $state<HTMLDivElement | null>(null);
   let composing = false;
   let lastSyncedRev = -1;
   let lastEmittedHtml = '';
+  let lastSlashSpan: { endOffset: number; length: number } | null = null;
 
   $effect(() => {
     if (!el) return;
@@ -62,6 +70,129 @@
     range.collapse(pos === 'start');
     sel.removeAllRanges();
     sel.addRange(range);
+  }
+
+  function findTextPosition(root: HTMLElement, targetOffset: number): { node: Node; offset: number } | null {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let walked = 0;
+    let lastNode: Node | null = null;
+    let current = walker.nextNode();
+    while (current) {
+      const len = current.textContent?.length ?? 0;
+      if (targetOffset <= walked + len) {
+        return { node: current, offset: Math.max(0, targetOffset - walked) };
+      }
+      walked += len;
+      lastNode = current;
+      current = walker.nextNode();
+    }
+    if (lastNode) {
+      return { node: lastNode, offset: lastNode.textContent?.length ?? 0 };
+    }
+    return null;
+  }
+
+  function getCaretTextOffset(): number | null {
+    if (!el) return null;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed || !el.contains(sel.anchorNode)) {
+      return null;
+    }
+    const range = sel.getRangeAt(0);
+    const probe = document.createRange();
+    probe.selectNodeContents(el);
+    probe.setEnd(range.startContainer, range.startOffset);
+    return probe.toString().length;
+  }
+
+  function syncSlashTrigger(): void {
+    if (!allowSlashMenu || disabled || !el || !onSlashChange) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed || !el.contains(sel.anchorNode)) {
+      lastSlashSpan = null;
+      onSlashChange(null);
+      return;
+    }
+
+    const range = sel.getRangeAt(0);
+    const beforeRange = document.createRange();
+    beforeRange.selectNodeContents(el);
+    beforeRange.setEnd(range.startContainer, range.startOffset);
+    const rawBefore = beforeRange.toString();
+    const beforeText = rawBefore.replace(/\u00a0/g, ' ');
+    const lastSlash = beforeText.lastIndexOf('/');
+
+    if (lastSlash < 0) {
+      lastSlashSpan = null;
+      onSlashChange(null);
+      return;
+    }
+
+    // 仅在行首或空白字符后触发 `/`，避免在链接（https://）或日期（2026/12/07）中误触
+    if (lastSlash > 0 && !/\s/.test(beforeText[lastSlash - 1])) {
+      lastSlashSpan = null;
+      onSlashChange(null);
+      return;
+    }
+
+    const query = beforeText.slice(lastSlash + 1);
+    const isStandardQuery = /^[^\s/]{0,20}$/.test(query);
+    const isTableDimsQuery = /^[a-zA-Z\u4e00-\u9fa5]+\s+\d{0,2}(?:[\sxX*×]\d{0,2})?$/.test(query);
+
+    if (!isStandardQuery && !isTableDimsQuery) {
+      lastSlashSpan = null;
+      onSlashChange(null);
+      return;
+    }
+
+    const rects = range.getClientRects();
+    const candidate = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+    const fallbackRect = el.getBoundingClientRect();
+    const useFallback = candidate.width === 0 && candidate.height === 0;
+    const x = useFallback ? fallbackRect.left : candidate.left;
+    const top = useFallback ? fallbackRect.top : candidate.top;
+    const y = useFallback ? fallbackRect.bottom : candidate.bottom || candidate.top + 22;
+
+    lastSlashSpan = {
+      endOffset: rawBefore.length,
+      length: 1 + query.length,
+    };
+    onSlashChange({ query, rect: { x, y, top } });
+  }
+
+  /**
+   * 清除当前激活的 `/command` 文本片段，保留块内其余富文本内容并返回清理后的安全 HTML
+   */
+  export function consumeSlashToken(): string {
+    if (!el) return '';
+    const liveEnd = getCaretTextOffset();
+    const span = lastSlashSpan;
+
+    if (span && span.length > 0) {
+      const endOffset = liveEnd ?? span.endOffset;
+      const startOffset = Math.max(0, endOffset - span.length);
+      const startPos = findTextPosition(el, startOffset);
+      const endPos = findTextPosition(el, endOffset);
+
+      if (startPos && endPos) {
+        const delRange = document.createRange();
+        delRange.setStart(startPos.node, startPos.offset);
+        delRange.setEnd(endPos.node, endPos.offset);
+        delRange.deleteContents();
+
+        const sel = window.getSelection();
+        if (sel && document.activeElement === el) {
+          delRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(delRange);
+        }
+      }
+    }
+
+    lastSlashSpan = null;
+    const cleaned = sanitizeInlineHtml(el.innerHTML);
+    lastEmittedHtml = cleaned;
+    return cleaned;
   }
 
   function isCaretAtStart(): boolean {
@@ -145,8 +276,13 @@
 
   function handleInput(): void {
     if (composing) return;
-    if (checkMarkdownShortcut()) return;
+    if (checkMarkdownShortcut()) {
+      lastSlashSpan = null;
+      onSlashChange?.(null);
+      return;
+    }
     emitCurrent();
+    syncSlashTrigger();
   }
 
   function wrapSelectionInCode(): void {
@@ -176,6 +312,11 @@
 
   function handleKeyDown(e: KeyboardEvent): void {
     if (composing || e.isComposing) return;
+
+    if (allowSlashMenu && onSlashKeyDown && onSlashKeyDown(e)) {
+      e.preventDefault();
+      return;
+    }
 
     const mod = e.metaKey || e.ctrlKey;
     if (mod) {
@@ -292,5 +433,13 @@
   }}
   oninput={handleInput}
   onkeydown={handleKeyDown}
+  onkeyup={(e) => {
+    if (allowSlashMenu && (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End')) {
+      syncSlashTrigger();
+    }
+  }}
+  onclick={() => {
+    if (allowSlashMenu) syncSlashTrigger();
+  }}
   onpaste={handlePaste}
 ></div>

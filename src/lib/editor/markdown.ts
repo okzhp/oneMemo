@@ -183,7 +183,7 @@ function splitTableRow(line: string): string[] {
 }
 
 function isTableSeparator(line: string): boolean {
-  return /^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line);
+  return /^\s*(?:\|(?:\s*:?-{2,}:?\s*\|)+|(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?)\s*$/.test(line);
 }
 
 /**
@@ -209,7 +209,7 @@ export function markdownToBlocks(content: string): EditorBlock[] {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      const colCount = Math.max(2, ...rows.map((r) => r.length));
+      const colCount = Math.max(1, ...rows.map((r) => r.length));
       const normalized = rows.map((r) => {
         const copy = [...r];
         while (copy.length < colCount) copy.push('');
