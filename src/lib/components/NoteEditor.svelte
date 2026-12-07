@@ -1186,26 +1186,36 @@
         <div class="space-y-1.5">
           {#each blocks as block, idx (block.id)}
             {#if block.type === 'table'}
-              <!-- Interactive Table Block (Minimalist Horizontal Style) -->
-              <div class="my-3.5 group">
+              <!-- Interactive Table Block (Zebra Striped Style) -->
+              <div
+                class="my-3.5 rounded-xl border overflow-hidden group"
+                style="border-color: var(--m-border); background: var(--m-editor);"
+              >
                 <div class="overflow-x-auto thin-scroll">
                   <table class="w-full border-collapse text-sm">
                     <tbody>
                       {#each block.rows as row, rIdx}
                         {@const isHeader = rIdx === 0}
                         {@const isLastRow = rIdx === block.rows.length - 1}
-                        <tr>
+                        {@const isStriped = !isHeader && rIdx % 2 === 0}
+                        <tr
+                          style="background: {isHeader
+                            ? 'var(--m-table-head)'
+                            : isStriped
+                              ? 'color-mix(in srgb, var(--m-table-head) 58%, transparent)'
+                              : 'transparent'};"
+                        >
                           {#each row as cellHtml, cIdx}
                             <td
-                              class="px-2.5 align-top min-w-[96px] {isHeader ? 'py-2' : 'py-2.5'}"
+                              class="px-3 py-2 align-top min-w-[96px]"
                               style="
                                 border-bottom: {isHeader
-                                  ? '1.5px solid var(--m-border)'
+                                  ? '1px solid var(--m-border)'
                                   : isLastRow
                                     ? 'none'
-                                    : '1px solid color-mix(in srgb, var(--m-border) 70%, transparent)'};
+                                    : '1px solid color-mix(in srgb, var(--m-border) 60%, transparent)'};
                                 font-weight: {isHeader ? '600' : '400'};
-                                color: {isHeader ? 'var(--m-muted)' : 'var(--m-fg)'};
+                                color: var(--m-fg);
                               "
                             >
                               <RichBlock
@@ -1234,8 +1244,8 @@
                   >
                     <div class="overflow-hidden">
                       <div
-                        class="pt-2 mt-1 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
-                        style="border-color: color-mix(in srgb, var(--m-border) 65%, transparent); color: var(--m-muted);"
+                        class="px-2.5 py-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+                        style="background: var(--m-sidebar); border-color: var(--m-border); color: var(--m-muted);"
                       >
                         <div class="flex items-center gap-1.5">
                           <button
