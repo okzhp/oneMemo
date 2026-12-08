@@ -1,4 +1,4 @@
-import type { EditorBlock, ImageBlock, NoteMeta, TableBlock, TextBlock } from '../types';
+import type { CodeBlock, EditorBlock, ImageBlock, NoteMeta, TableBlock, TextBlock } from '../types';
 
 let blockCounter = 0;
 export function nextBlockId(): string {
@@ -34,7 +34,7 @@ export function sanitizeInlineHtml(dirty: string): string {
 
   const cleanNode = (node: Node): string => {
     if (node.nodeType === Node.TEXT_NODE) {
-      return escapeHtml(node.textContent ?? '');
+      return escapeHtml((node.textContent ?? '').replace(/\u200B/g, ''));
     }
     if (node.nodeType !== Node.ELEMENT_NODE) {
       return '';
@@ -135,7 +135,7 @@ export function inlineHtmlToMarkdown(html: string): string {
 
   const toMd = (node: Node): string => {
     if (node.nodeType === Node.TEXT_NODE) {
-      return (node.textContent ?? '').replace(/\u00a0/g, ' ');
+      return (node.textContent ?? '').replace(/\u00a0/g, ' ').replace(/\u200B/g, '');
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
 
@@ -174,7 +174,9 @@ export function inlineHtmlToMarkdown(html: string): string {
 }
 
 export function stripHtmlToText(html: string): string {
-  return unescapeHtml(html.replace(/<[^>]+>/g, '')).replace(/\u00a0/g, ' ');
+  return unescapeHtml(html.replace(/<[^>]+>/g, ''))
+    .replace(/\u00a0/g, ' ')
+    .replace(/\u200B/g, '');
 }
 
 function splitUnescapedPipes(raw: string): string[] {
@@ -208,7 +210,7 @@ function isTableSeparator(line: string): boolean {
 }
 
 /**
- * 将 Markdown 文档解析为可编辑块列表（支持多级标题、待办、列表、引用、表格、图片）
+ * 将 Markdown 文档解析为可编辑块列表（支持多级标题、待办、列表、引用、代码块、表格、图片）
  */
 export function markdownToBlocks(content: string): EditorBlock[] {
   const lines = (content || '').replace(/\r\n/g, '\n').split('\n');
@@ -217,6 +219,30 @@ export function markdownToBlocks(content: string): EditorBlock[] {
 
   while (i < lines.length) {
     const line = lines[i];
+
+    // 围栏代码块识别（支持 ``` 或更长反引号围栏）
+    const fenceMatch = line.match(/^(`{3,})\s*([^\s`]*)\s*$/);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const language = fenceMatch[2] ?? '';
+      const codeLines: string[] = [];
+      i += 1;
+      const closeRe = new RegExp('^`{' + fence.length + ',}\\s*$');
+      while (i < lines.length && !closeRe.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) {
+        i += 1; // 跳过结束围栏
+      }
+      blocks.push({
+        id: nextBlockId(),
+        type: 'code',
+        language,
+        code: codeLines.join('\n'),
+      } satisfies CodeBlock);
+      continue;
+    }
 
     // GFM 表格识别
     if (
@@ -380,6 +406,18 @@ export function blocksToMarkdown(blocks: EditorBlock[]): string {
       case 'p':
         lines.push(inlineHtmlToMarkdown(block.html));
         break;
+      case 'code': {
+        const backtickRuns = block.code.match(/`{3,}/g) ?? [];
+        const maxTicks = backtickRuns.reduce((m, s) => Math.max(m, s.length), 2);
+        const fence = '`'.repeat(Math.max(3, maxTicks + 1));
+        const lang = block.language.trim();
+        lines.push(`${fence}${lang}`);
+        if (block.code.length > 0) {
+          lines.push(block.code);
+        }
+        lines.push(fence);
+        break;
+      }
       case 'image': {
         const metaAlt = block.size === 'md' ? block.alt : `${block.alt}|${block.size}`;
         lines.push(`![${metaAlt}](${block.src})`);
@@ -415,10 +453,40 @@ export function extractNoteMeta(content: string): NoteMeta {
   let doneTodos = 0;
   let hasTable = false;
   let hasImage = false;
+  let hasCode = false;
   let charCount = 0;
+  let inCodeFence = false;
+  let codeFenceLen = 3;
 
   for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i].trim();
+    const line = lines[i];
+    const raw = line.trim();
+
+    if (inCodeFence) {
+      const closeMatch = line.match(/^(`{3,})\s*$/);
+      if (closeMatch && closeMatch[1].length >= codeFenceLen) {
+        inCodeFence = false;
+        continue;
+      }
+      if (raw) {
+        charCount += raw.replace(/\s/g, '').length;
+        if (!title) {
+          title = raw;
+        } else if (!summary) {
+          summary = raw;
+        }
+      }
+      continue;
+    }
+
+    const openFence = line.match(/^(`{3,})\s*([^\s`]*)\s*$/);
+    if (openFence) {
+      inCodeFence = true;
+      codeFenceLen = openFence[1].length;
+      hasCode = true;
+      continue;
+    }
+
     if (!raw) continue;
 
     if (isTableSeparator(raw)) {
@@ -486,14 +554,28 @@ export function extractNoteMeta(content: string): NoteMeta {
 
   return {
     title: title || '新建备忘录',
-    summary: summary || '无附加内容',
+    summary: summary || (hasCode ? '[代码块]' : '无附加内容'),
     totalTodos,
     doneTodos,
     hasTable,
     hasImage,
+    hasCode,
     urls,
     charCount,
   };
+}
+
+/**
+ * 判断备忘录内容是否实质为空（无文本、无图片、无表格、无代码块）
+ */
+export function isNoteContentEmpty(content: string): boolean {
+  const blocks = markdownToBlocks(content);
+  return blocks.every((blk) => {
+    if (blk.type === 'image' || blk.type === 'table' || blk.type === 'code') {
+      return false;
+    }
+    return stripHtmlToText(blk.html).trim() === '';
+  });
 }
 
 function stripMarkdownDecorators(line: string): string {

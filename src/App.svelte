@@ -1,13 +1,58 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { memoApi } from './lib/api';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import NoteEditor from './lib/components/NoteEditor.svelte';
   import NoteList from './lib/components/NoteList.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
+  import { extractNoteMeta, isNoteContentEmpty } from './lib/editor/markdown';
   import { downloadBackupBundle, downloadNoteAsMarkdown, parseBackupFile } from './lib/export';
   import { applyThemePreference, getSavedTheme, listenThemeStorageSync } from './lib/theme';
   import type { Folder, NavView, Note, ThemePreference } from './lib/types';
+
+  const PANE_WIDTHS_KEY = 'onememo_pane_widths_v1';
+  const MIN_SIDEBAR_WIDTH = 170;
+  const DEFAULT_SIDEBAR_WIDTH = 224;
+  const MIN_LIST_WIDTH = 176;
+  const DEFAULT_LIST_WIDTH = 296;
+  const MIN_EDITOR_WIDTH = 404;
+  const SIDEBAR_INLINE_MIN_WIDTH = MIN_SIDEBAR_WIDTH + MIN_LIST_WIDTH + MIN_EDITOR_WIDTH;
+
+  type PendingDeleteAction =
+    | { kind: 'soft'; noteId: string; title: string }
+    | { kind: 'purge'; noteId: string; title: string }
+    | { kind: 'empty-trash'; count: number };
+
+  function loadSavedPaneWidths(): { sidebar: number; list: number } {
+    try {
+      const raw = localStorage.getItem(PANE_WIDTHS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { sidebar?: unknown; list?: unknown };
+        const sidebar =
+          typeof parsed.sidebar === 'number' && Number.isFinite(parsed.sidebar)
+            ? Math.max(MIN_SIDEBAR_WIDTH, Math.round(parsed.sidebar))
+            : DEFAULT_SIDEBAR_WIDTH;
+        const list =
+          typeof parsed.list === 'number' && Number.isFinite(parsed.list)
+            ? Math.max(MIN_LIST_WIDTH, Math.round(parsed.list))
+            : DEFAULT_LIST_WIDTH;
+        return { sidebar, list };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { sidebar: DEFAULT_SIDEBAR_WIDTH, list: DEFAULT_LIST_WIDTH };
+  }
+
+  function persistPaneWidths(sidebar: number, list: number): void {
+    try {
+      localStorage.setItem(PANE_WIDTHS_KEY, JSON.stringify({ sidebar, list }));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  const initialWidths = loadSavedPaneWidths();
 
   let folders = $state<Folder[]>([]);
   let allNotes = $state<Note[]>([]);
@@ -15,7 +60,21 @@
   let activeNav = $state<NavView>('all');
   let activeNoteId = $state<string | null>(null);
   let searchQuery = $state('');
-  let saveState = $state<'saved' | 'saving'>('saved');
+
+  // 未输入内容的“新建备忘录”仅存在内存草稿态，不落盘；点击别处自动移除
+  let draftNote = $state<Note | null>(null);
+  let prevNoteIdBeforeDraft: string | null = null;
+  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftMaterializing: Promise<Note | null> | null = null;
+
+  // 桌面端三栏可拖拽宽度状态（含最小宽度约束）
+  let sidebarWidth = $state(initialWidths.sidebar);
+  let listWidth = $state(initialWidths.list);
+  let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1080);
+  let resizingPane = $state<'sidebar' | 'list' | null>(null);
+  let resizeStartX = 0;
+  let resizeStartWidth = 0;
+  let resizeContainerWidth = 1080;
 
   let sidebarDesktopOpen = $state(true);
   let mobileSidebarOpen = $state(false);
@@ -28,20 +87,57 @@
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // 备忘录删除二次确认弹窗（原生 <dialog>）
+  let pendingDelete = $state<PendingDeleteAction | null>(null);
+  let deleteNoteDialogEl = $state<HTMLDialogElement | null>(null);
+  let deleteDialogPressedOutside = false;
+
   // 按 noteId 维护防抖保存队列，防止快速切换笔记/刷新/关闭窗口时丢失最近编辑
   const pendingSaves = new Map<string, { content: string; timer: ReturnType<typeof setTimeout> }>();
   const inflightSaves = new Map<string, Promise<void>>();
 
+  let shellEl = $state<HTMLDivElement | null>(null);
+  let editorWrapEl = $state<HTMLDivElement | null>(null);
   let noteListRef = $state<{ focusSearch: () => void } | undefined>(undefined);
+  let noteEditorRef = $state<
+    { adoptNoteId: (oldId: string, newId: string) => void; focusTitle: () => void } | undefined
+  >(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
 
   const isNative = memoApi.isNative();
+  // 窗口宽度不足三栏最小总宽 (750px) 时自动收起内联文件夹栏，保持「备忘录列表 + 编辑区」并排（对齐 Apple Notes）
+  const canShowInlineSidebar = $derived(viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH);
+  const sidebarInlineVisible = $derived(canShowInlineSidebar && sidebarDesktopOpen);
 
-  const activeNote = $derived(
-    visibleNotes.find((n) => n.id === activeNoteId) ??
+  const clampedPaneWidths = $derived.by(() => {
+    const total = Math.max(viewportWidth, MIN_LIST_WIDTH + MIN_EDITOR_WIDTH);
+    if (sidebarInlineVisible) {
+      const maxSidebar = Math.max(MIN_SIDEBAR_WIDTH, total - MIN_LIST_WIDTH - MIN_EDITOR_WIDTH);
+      const s = Math.min(Math.max(sidebarWidth, MIN_SIDEBAR_WIDTH), maxSidebar);
+      const maxList = Math.max(MIN_LIST_WIDTH, total - s - MIN_EDITOR_WIDTH);
+      const l = Math.min(Math.max(listWidth, MIN_LIST_WIDTH), maxList);
+      return { sidebar: s, list: l, maxSidebar, maxList };
+    }
+    const maxList = Math.max(MIN_LIST_WIDTH, total - MIN_EDITOR_WIDTH);
+    const l = Math.min(Math.max(listWidth, MIN_LIST_WIDTH), maxList);
+    return { sidebar: sidebarWidth, list: l, maxSidebar: sidebarWidth, maxList };
+  });
+
+  const displayedNotes = $derived.by(() => {
+    if (!draftNote || activeNav === 'trash') return visibleNotes;
+    return [draftNote, ...visibleNotes];
+  });
+
+  const activeNote = $derived.by(() => {
+    if (draftNote && activeNoteId === draftNote.id) {
+      return draftNote;
+    }
+    return (
+      visibleNotes.find((n) => n.id === activeNoteId) ??
       allNotes.find((n) => n.id === activeNoteId) ??
       null
-  );
+    );
+  });
 
   const allCount = $derived(allNotes.filter((n) => n.deleted_at === null).length);
   const pinnedCount = $derived(allNotes.filter((n) => n.deleted_at === null && n.is_pinned).length);
@@ -69,11 +165,201 @@
     }, 3400);
   }
 
-  function updateSaveState(): void {
-    saveState = pendingSaves.size > 0 || inflightSaves.size > 0 ? 'saving' : 'saved';
+  // ---------- Desktop Three-Pane Drag Resizing ----------
+
+  function startPaneResize(pane: 'sidebar' | 'list', e: PointerEvent): void {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    discardEmptyDraft(true);
+    const target = e.currentTarget as HTMLElement;
+    target.setPointerCapture(e.pointerId);
+    resizingPane = pane;
+    resizeStartX = e.clientX;
+    resizeStartWidth = pane === 'sidebar' ? clampedPaneWidths.sidebar : clampedPaneWidths.list;
+    resizeContainerWidth = shellEl?.clientWidth || window.innerWidth;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+  }
+
+  function movePaneResize(pane: 'sidebar' | 'list', e: PointerEvent): void {
+    if (resizingPane !== pane) return;
+    const dx = e.clientX - resizeStartX;
+    if (pane === 'sidebar') {
+      const maxSidebar = Math.max(
+        MIN_SIDEBAR_WIDTH,
+        resizeContainerWidth - clampedPaneWidths.list - MIN_EDITOR_WIDTH
+      );
+      sidebarWidth = Math.round(
+        Math.min(Math.max(resizeStartWidth + dx, MIN_SIDEBAR_WIDTH), maxSidebar)
+      );
+    } else {
+      const activeSidebar = sidebarInlineVisible ? clampedPaneWidths.sidebar : 0;
+      const maxList = Math.max(MIN_LIST_WIDTH, resizeContainerWidth - activeSidebar - MIN_EDITOR_WIDTH);
+      listWidth = Math.round(Math.min(Math.max(resizeStartWidth + dx, MIN_LIST_WIDTH), maxList));
+    }
+  }
+
+  function endPaneResize(e: PointerEvent): void {
+    if (!resizingPane) return;
+    const target = e.currentTarget as HTMLElement;
+    if (target.hasPointerCapture(e.pointerId)) {
+      target.releasePointerCapture(e.pointerId);
+    }
+    resizingPane = null;
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+    persistPaneWidths(sidebarWidth, listWidth);
+  }
+
+  function handleResizerKeyDown(pane: 'sidebar' | 'list', e: KeyboardEvent): void {
+    const step = e.shiftKey ? 32 : 16;
+    if (pane === 'sidebar') {
+      const maxSidebar = Math.max(
+        MIN_SIDEBAR_WIDTH,
+        (shellEl?.clientWidth || window.innerWidth) - clampedPaneWidths.list - MIN_EDITOR_WIDTH
+      );
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        sidebarWidth = Math.max(MIN_SIDEBAR_WIDTH, clampedPaneWidths.sidebar - step);
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        sidebarWidth = Math.min(maxSidebar, clampedPaneWidths.sidebar + step);
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        sidebarWidth = MIN_SIDEBAR_WIDTH;
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        sidebarWidth = maxSidebar;
+        persistPaneWidths(sidebarWidth, listWidth);
+      }
+    } else {
+      const activeSidebar = sidebarInlineVisible ? clampedPaneWidths.sidebar : 0;
+      const maxList = Math.max(
+        MIN_LIST_WIDTH,
+        (shellEl?.clientWidth || window.innerWidth) - activeSidebar - MIN_EDITOR_WIDTH
+      );
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        listWidth = Math.max(MIN_LIST_WIDTH, clampedPaneWidths.list - step);
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        listWidth = Math.min(maxList, clampedPaneWidths.list + step);
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        listWidth = MIN_LIST_WIDTH;
+        persistPaneWidths(sidebarWidth, listWidth);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        listWidth = maxList;
+        persistPaneWidths(sidebarWidth, listWidth);
+      }
+    }
+  }
+
+  // ---------- Empty Draft & Pending Save Management ----------
+
+  function discardEmptyDraft(restoreSelection = true): void {
+    if (!draftNote || draftMaterializing) return;
+    if (!isNoteContentEmpty(draftNote.content)) return;
+    if (draftSaveTimer) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    const removedId = draftNote.id;
+    draftNote = null;
+    if (restoreSelection && activeNoteId === removedId) {
+      activeNoteId =
+        prevNoteIdBeforeDraft && visibleNotes.some((n) => n.id === prevNoteIdBeforeDraft)
+          ? prevNoteIdBeforeDraft
+          : (visibleNotes[0]?.id ?? null);
+    }
+  }
+
+  async function materializeDraftNow(allowEmpty = false): Promise<string | null> {
+    if (!draftNote) return activeNoteId;
+    if (draftMaterializing) {
+      const existing = await draftMaterializing;
+      return existing?.id ?? null;
+    }
+    if (!allowEmpty && isNoteContentEmpty(draftNote.content)) {
+      discardEmptyDraft(true);
+      return null;
+    }
+    if (draftSaveTimer) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+
+    const snapshot = draftNote;
+    let task: Promise<Note | null> | null = null;
+    task = (async (): Promise<Note | null> => {
+      try {
+        const created = await memoApi.createNote({
+          folder_id: snapshot.folder_id,
+          content: snapshot.content,
+          is_pinned: snapshot.is_pinned,
+        });
+
+        const latestDraft = draftNote?.id === snapshot.id ? draftNote : null;
+        const latestContent = latestDraft ? latestDraft.content : snapshot.content;
+        const mergedNote: Note =
+          latestContent !== snapshot.content
+            ? { ...created, content: latestContent, updated_at: Date.now() }
+            : created;
+
+        noteEditorRef?.adoptNoteId(snapshot.id, created.id);
+        draftNote = null;
+
+        allNotes = [mergedNote, ...allNotes.filter((n) => n.id !== created.id)];
+        visibleNotes = [mergedNote, ...visibleNotes.filter((n) => n.id !== created.id)];
+
+        if (activeNoteId === snapshot.id) {
+          activeNoteId = created.id;
+        }
+
+        if (latestContent !== snapshot.content) {
+          schedulePersistedSave(created.id, latestContent);
+        }
+        return mergedNote;
+      } catch {
+        showToast('创建备忘录失败，请重试');
+        return null;
+      } finally {
+        if (draftMaterializing === task) {
+          draftMaterializing = null;
+        }
+      }
+    })();
+
+    draftMaterializing = task;
+    const saved = await task;
+    return saved?.id ?? null;
+  }
+
+  function schedulePersistedSave(noteId: string, content: string): void {
+    const prev = pendingSaves.get(noteId);
+    if (prev) clearTimeout(prev.timer);
+
+    const timer = setTimeout(() => {
+      void flushNoteSave(noteId);
+    }, 240);
+    pendingSaves.set(noteId, { content, timer });
   }
 
   function flushNoteSave(noteId: string): Promise<void> {
+    if (draftNote && draftNote.id === noteId) {
+      if (isNoteContentEmpty(draftNote.content)) {
+        discardEmptyDraft(false);
+        return Promise.resolve();
+      }
+      return materializeDraftNow().then(() => undefined);
+    }
+
     const entry = pendingSaves.get(noteId);
     if (!entry) {
       return inflightSaves.get(noteId) ?? Promise.resolve();
@@ -98,15 +384,20 @@
         if (inflightSaves.get(noteId) === run) {
           inflightSaves.delete(noteId);
         }
-        updateSaveState();
       });
 
     inflightSaves.set(noteId, run);
-    updateSaveState();
     return run;
   }
 
   async function flushAllPendingSaves(): Promise<void> {
+    if (draftNote) {
+      if (isNoteContentEmpty(draftNote.content) && !draftMaterializing) {
+        discardEmptyDraft(true);
+      } else {
+        await materializeDraftNow();
+      }
+    }
     const ids = new Set<string>([...pendingSaves.keys(), ...inflightSaves.keys()]);
     if (ids.size === 0) return;
     await Promise.all(Array.from(ids, (id) => flushNoteSave(id)));
@@ -143,6 +434,7 @@
   }
 
   function handleSelectNav(nav: NavView): void {
+    discardEmptyDraft(false);
     activeNav = nav;
     mobileSidebarOpen = false;
     mobileStage = 'list';
@@ -150,6 +442,7 @@
   }
 
   function handleSearchChange(q: string): void {
+    discardEmptyDraft(true);
     searchQuery = q;
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
@@ -158,50 +451,159 @@
   }
 
   async function handleCreateNote(): Promise<void> {
+    // 若当前已有空新建草稿，直接聚焦标题，避免重复生成空草稿
+    if (draftNote) {
+      if (isNoteContentEmpty(draftNote.content)) {
+        mobileStage = 'editor';
+        await tick();
+        noteEditorRef?.focusTitle();
+        return;
+      }
+      await materializeDraftNow();
+    }
+
     await flushAllPendingSaves();
-    if (activeNav === 'trash') activeNav = 'all';
+    if (activeNav === 'trash') {
+      activeNav = 'all';
+      await refreshVisible(false);
+    }
+    if (searchQuery) {
+      searchQuery = '';
+      await refreshVisible(false);
+    }
+
+    prevNoteIdBeforeDraft = activeNoteId;
     const folderId =
       activeNav !== 'all' && activeNav !== 'pinned' ? activeNav : (folders[0]?.id ?? null);
-    const created = await memoApi.createNote({
+
+    const draft: Note = {
+      id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       folder_id: folderId,
       content: '# \n',
       is_pinned: activeNav === 'pinned',
-    });
-    searchQuery = '';
-    activeNoteId = created.id;
+      version: 0,
+      updated_at: Date.now(),
+      deleted_at: null,
+    };
+
+    draftNote = draft;
+    activeNoteId = draft.id;
     mobileStage = 'editor';
-    await refreshAll(true);
+    await tick();
+    noteEditorRef?.focusTitle();
   }
 
   function handleChangeContent(noteId: string, content: string): void {
+    if (draftNote && draftNote.id === noteId) {
+      draftNote = { ...draftNote, content, updated_at: Date.now() };
+      if (draftSaveTimer) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      // 空内容绝不落盘，仅在真正输入内容后防抖创建
+      if (!isNoteContentEmpty(content) && !draftMaterializing) {
+        draftSaveTimer = setTimeout(() => {
+          draftSaveTimer = null;
+          void materializeDraftNow();
+        }, 240);
+      }
+      return;
+    }
+
     // Local-First 乐观更新内存态，按 noteId 防抖落盘 SQLite，切换/关闭前强制 flush
     const now = Date.now();
     allNotes = allNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
     visibleNotes = visibleNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
-
-    const prev = pendingSaves.get(noteId);
-    if (prev) clearTimeout(prev.timer);
-
-    const timer = setTimeout(() => {
-      void flushNoteSave(noteId);
-    }, 240);
-    pendingSaves.set(noteId, { content, timer });
-    updateSaveState();
+    schedulePersistedSave(noteId, content);
   }
 
   async function handleTogglePin(noteId: string): Promise<void> {
+    if (draftNote && draftNote.id === noteId) {
+      draftNote = { ...draftNote, is_pinned: !draftNote.is_pinned };
+      showToast(draftNote.is_pinned ? '已设为置顶' : '已取消置顶');
+      return;
+    }
     const updated = await memoApi.togglePinNote(noteId);
     await refreshAll(true);
     showToast(updated.is_pinned ? '已置顶备忘录' : '已取消置顶');
   }
 
   async function handleMoveFolder(noteId: string, folderId: string | null): Promise<void> {
+    if (draftNote && draftNote.id === noteId) {
+      draftNote = { ...draftNote, folder_id: folderId };
+      showToast('已更新所属文件夹');
+      return;
+    }
     await memoApi.moveNoteFolder(noteId, folderId);
     await refreshAll(true);
     showToast('已更新所属文件夹');
   }
 
-  async function handleSoftDelete(noteId: string): Promise<void> {
+  // ---------- Delete Confirmation Modal (<dialog>) ----------
+
+  async function requestSoftDelete(noteId: string): Promise<void> {
+    if (draftNote && draftNote.id === noteId) {
+      if (draftSaveTimer) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      draftNote = null;
+      activeNoteId =
+        prevNoteIdBeforeDraft && visibleNotes.some((n) => n.id === prevNoteIdBeforeDraft)
+          ? prevNoteIdBeforeDraft
+          : (visibleNotes[0]?.id ?? null);
+      mobileStage = 'list';
+      return;
+    }
+
+    const target =
+      visibleNotes.find((n) => n.id === noteId) ?? allNotes.find((n) => n.id === noteId);
+    const title = target ? extractNoteMeta(target.content).title : '该备忘录';
+    pendingDelete = { kind: 'soft', noteId, title };
+    await tick();
+    deleteNoteDialogEl?.showModal();
+  }
+
+  async function requestPurge(noteId: string): Promise<void> {
+    const target =
+      visibleNotes.find((n) => n.id === noteId) ?? allNotes.find((n) => n.id === noteId);
+    const title = target ? extractNoteMeta(target.content).title : '该备忘录';
+    pendingDelete = { kind: 'purge', noteId, title };
+    await tick();
+    deleteNoteDialogEl?.showModal();
+  }
+
+  async function requestEmptyTrash(): Promise<void> {
+    if (trashCount === 0) return;
+    pendingDelete = { kind: 'empty-trash', count: trashCount };
+    await tick();
+    deleteNoteDialogEl?.showModal();
+  }
+
+  function isPointerOutsideDeleteDialog(e: PointerEvent): boolean {
+    if (!deleteNoteDialogEl) return false;
+    const r = deleteNoteDialogEl.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+
+  function handleDeleteNoteDialogClose(): void {
+    if (!deleteNoteDialogEl) return;
+    const choice = deleteNoteDialogEl.returnValue;
+    deleteNoteDialogEl.returnValue = '';
+    const action = pendingDelete;
+    pendingDelete = null;
+    if (choice !== 'confirm' || !action) return;
+
+    if (action.kind === 'soft') {
+      void executeSoftDelete(action.noteId);
+    } else if (action.kind === 'purge') {
+      void executePurge(action.noteId);
+    } else if (action.kind === 'empty-trash') {
+      void executeEmptyTrash();
+    }
+  }
+
+  async function executeSoftDelete(noteId: string): Promise<void> {
     await flushNoteSave(noteId);
     await memoApi.softDeleteNote(noteId);
     if (activeNoteId === noteId) {
@@ -222,14 +624,14 @@
     showToast('已恢复备忘录');
   }
 
-  async function handlePurge(noteId: string): Promise<void> {
+  async function executePurge(noteId: string): Promise<void> {
     await memoApi.purgeNote(noteId);
     mobileStage = 'list';
     await refreshAll(false);
     showToast('已彻底删除');
   }
 
-  async function handleEmptyTrash(): Promise<void> {
+  async function executeEmptyTrash(): Promise<void> {
     await memoApi.emptyTrash();
     await refreshAll(false);
     showToast('已清空最近删除');
@@ -303,20 +705,39 @@
   }
 
   function handleToggleSidebar(): void {
-    if (window.innerWidth < 768) {
-      mobileSidebarOpen = !mobileSidebarOpen;
-    } else {
+    if (canShowInlineSidebar) {
       sidebarDesktopOpen = !sidebarDesktopOpen;
+      mobileSidebarOpen = false;
+    } else {
+      mobileSidebarOpen = !mobileSidebarOpen;
     }
   }
 
   onMount(() => {
     applyThemePreference(theme);
+    viewportWidth = window.innerWidth;
     void refreshAll(false);
 
     const stopStorageSync = listenThemeStorageSync((nextPref) => {
       theme = nextPref;
     });
+
+    const onWindowResize = () => {
+      viewportWidth = window.innerWidth;
+      if (viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH && mobileSidebarOpen) {
+        mobileSidebarOpen = false;
+      }
+    };
+
+    // 点击编辑区外任意位置时，自动移除空内容的新建草稿（使用 click 避免 pointerdown 阶段列表位移导致误点）
+    const onWindowClick = (e: MouseEvent) => {
+      if (!draftNote || draftMaterializing || !isNoteContentEmpty(draftNote.content)) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (editorWrapEl?.contains(target)) return;
+      if (target.closest('[data-keep-draft], dialog')) return;
+      discardEmptyDraft(true);
+    };
 
     // iOS / Android WKWebView 软键盘弹起视口补偿，避免底部快捷格式栏被遮挡
     const vv = window.visualViewport;
@@ -331,11 +752,12 @@
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
+      const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
+      const altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         cmdPaletteRef?.open();
-      } else if ((e.altKey || mod) && e.key.toLowerCase() === 'n') {
+      } else if ((altOnly || mod) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
       } else if (mod && e.key.toLowerCase() === 'f') {
@@ -358,11 +780,15 @@
       }
     };
 
+    window.addEventListener('resize', onWindowResize);
+    window.addEventListener('click', onWindowClick);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       stopStorageSync();
+      window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('click', onWindowClick);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -376,15 +802,19 @@
 </script>
 
 <div
+  bind:this={shellEl}
   class="safe-area-shell h-full w-full flex overflow-hidden relative"
   style="
     height: 100dvh;
+    --sidebar-w: {clampedPaneWidths.sidebar}px;
+    --list-w: {clampedPaneWidths.list}px;
+    --editor-min-w: {MIN_EDITOR_WIDTH}px;
     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
     background: var(--m-bg);
     color: var(--m-fg);
   "
 >
-  {#if sidebarDesktopOpen || mobileSidebarOpen}
+  {#if sidebarInlineVisible || mobileSidebarOpen}
     <Sidebar
       {folders}
       {activeNav}
@@ -394,7 +824,8 @@
       {folderCounts}
       {theme}
       {isNative}
-      mobileOpen={mobileSidebarOpen}
+      inlineMode={sidebarInlineVisible}
+      drawerOpen={mobileSidebarOpen}
       onSelectNav={handleSelectNav}
       onCreateFolder={(name) => void handleCreateFolder(name)}
       onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
@@ -406,17 +837,50 @@
     />
   {/if}
 
-  <div class="{mobileStage === 'list' ? 'flex' : 'hidden md:flex'} h-full w-full md:w-auto shrink-0">
+  {#if sidebarInlineVisible}
+    <!-- Resizer: Sidebar <-> NoteList (Desktop) -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="调整侧边栏宽度"
+      aria-valuemin={MIN_SIDEBAR_WIDTH}
+      aria-valuemax={clampedPaneWidths.maxSidebar}
+      aria-valuenow={clampedPaneWidths.sidebar}
+      class="pane-resizer"
+      class:resizing={resizingPane === 'sidebar'}
+      title="拖拽调整侧边栏宽度（双击恢复默认）"
+      onpointerdown={(e) => startPaneResize('sidebar', e)}
+      onpointermove={(e) => movePaneResize('sidebar', e)}
+      onpointerup={endPaneResize}
+      onpointercancel={endPaneResize}
+      ondblclick={() => {
+        sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
+        persistPaneWidths(sidebarWidth, listWidth);
+      }}
+      onkeydown={(e) => handleResizerKeyDown('sidebar', e)}
+    ></div>
+  {/if}
+
+  <div class="{mobileStage === 'list' ? 'flex' : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0">
     <NoteList
       bind:this={noteListRef}
-      notes={visibleNotes}
+      notes={displayedNotes}
       {folders}
       {activeNav}
       {activeNoteId}
       {searchQuery}
       onSearchChange={handleSearchChange}
       onSelectNote={(id) => {
-        if (activeNoteId && activeNoteId !== id) {
+        if (draftNote && draftNote.id !== id) {
+          if (isNoteContentEmpty(draftNote.content)) {
+            discardEmptyDraft(false);
+          } else {
+            void materializeDraftNow();
+          }
+        } else if (activeNoteId && activeNoteId !== id) {
           void flushNoteSave(activeNoteId);
         }
         activeNoteId = id;
@@ -424,28 +888,61 @@
       }}
       onCreateNote={() => void handleCreateNote()}
       onTogglePin={(id) => void handleTogglePin(id)}
-      onSoftDelete={(id) => void handleSoftDelete(id)}
+      onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
-      onPurge={(id) => void handlePurge(id)}
-      onEmptyTrash={() => void handleEmptyTrash()}
+      onPurge={(id) => void requestPurge(id)}
+      onEmptyTrash={() => void requestEmptyTrash()}
       onToggleSidebar={handleToggleSidebar}
-      onOpenCommandPalette={() => cmdPaletteRef?.open()}
     />
   </div>
 
-  <div class="{mobileStage === 'editor' ? 'flex' : 'hidden md:flex'} flex-1 min-w-0 h-full">
+  <!-- Resizer: NoteList <-> NoteEditor (Desktop) -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    role="separator"
+    tabindex="0"
+    aria-orientation="vertical"
+    aria-label="调整备忘录列表宽度"
+    aria-valuemin={MIN_LIST_WIDTH}
+    aria-valuemax={clampedPaneWidths.maxList}
+    aria-valuenow={clampedPaneWidths.list}
+    class="hidden min-[560px]:block pane-resizer"
+    class:resizing={resizingPane === 'list'}
+    title="拖拽调整备忘录列表宽度（双击恢复默认）"
+    onpointerdown={(e) => startPaneResize('list', e)}
+    onpointermove={(e) => movePaneResize('list', e)}
+    onpointerup={endPaneResize}
+    onpointercancel={endPaneResize}
+    ondblclick={() => {
+      listWidth = DEFAULT_LIST_WIDTH;
+      persistPaneWidths(sidebarWidth, listWidth);
+    }}
+    onkeydown={(e) => handleResizerKeyDown('list', e)}
+  ></div>
+
+  <div
+    bind:this={editorWrapEl}
+    class="{mobileStage === 'editor' ? 'flex' : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
+  >
     <NoteEditor
+      bind:this={noteEditorRef}
       note={activeNote}
       {folders}
-      {saveState}
       onChangeContent={handleChangeContent}
+      onEnsureNotePersisted={() => materializeDraftNow(true)}
       onMoveFolder={(id, fId) => void handleMoveFolder(id, fId)}
       onTogglePin={(id) => void handleTogglePin(id)}
-      onSoftDelete={(id) => void handleSoftDelete(id)}
+      onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
-      onPurge={(id) => void handlePurge(id)}
+      onPurge={(id) => void requestPurge(id)}
       onCreateNote={() => void handleCreateNote()}
-      onBackMobile={() => (mobileStage = 'list')}
+      onBackMobile={() => {
+        if (draftNote && isNoteContentEmpty(draftNote.content)) {
+          discardEmptyDraft(true);
+        }
+        mobileStage = 'list';
+      }}
       onNotify={(msg) => showToast(msg)}
     />
   </div>
@@ -455,7 +952,7 @@
     <div
       role="status"
       aria-live="polite"
-      class="fixed bottom-16 md:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
+      class="fixed bottom-16 min-[560px]:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
       <span class="truncate">{toastMsg}</span>
@@ -475,12 +972,88 @@
     </div>
   {/if}
 
+  <!-- Native Delete Note Confirmation <dialog> (Modern Web Guidance) -->
+  <dialog
+    bind:this={deleteNoteDialogEl}
+    closedby="any"
+    aria-labelledby="delete-note-dialog-title"
+    class="m-auto w-[min(360px,calc(100vw-32px))] rounded-2xl shadow-2xl"
+    onclose={handleDeleteNoteDialogClose}
+    onpointerdown={(e) => {
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        deleteDialogPressedOutside = isPointerOutsideDeleteDialog(e);
+      }
+    }}
+    onpointerup={(e) => {
+      if (
+        !('closedBy' in HTMLDialogElement.prototype) &&
+        deleteDialogPressedOutside &&
+        isPointerOutsideDeleteDialog(e)
+      ) {
+        deleteNoteDialogEl?.close();
+      }
+      deleteDialogPressedOutside = false;
+    }}
+  >
+    {#if pendingDelete}
+      <div
+        class="rounded-2xl border p-5"
+        style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+      >
+        <h1 id="delete-note-dialog-title" class="text-sm font-semibold mb-2">
+          {#if pendingDelete.kind === 'soft'}
+            删除备忘录「{pendingDelete.title}」？
+          {:else if pendingDelete.kind === 'purge'}
+            彻底删除备忘录「{pendingDelete.title}」？
+          {:else}
+            清空「最近删除」？
+          {/if}
+        </h1>
+        <p class="text-xs leading-relaxed mb-5" style="color: var(--m-muted);">
+          {#if pendingDelete.kind === 'soft'}
+            删除后将移至「最近删除」，30 天内仍可随时恢复。
+          {:else if pendingDelete.kind === 'purge'}
+            此操作不可撤销，该备忘录及其本地图片附件将被永久删除。
+          {:else}
+            将永久删除废纸篓中的 <strong style="color: var(--m-fg);">{pendingDelete.count}</strong> 条备忘录，此操作不可撤销。
+          {/if}
+        </p>
+        <form method="dialog" class="flex items-center justify-end gap-2">
+          <!-- svelte-ignore a11y_autofocus -->
+          <button
+            type="submit"
+            value="cancel"
+            autofocus
+            class="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+            style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            value="confirm"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+            style="background: var(--m-danger); color: #ffffff;"
+          >
+            {pendingDelete.kind === 'soft' ? '确认删除' : pendingDelete.kind === 'purge' ? '彻底删除' : '确认清空'}
+          </button>
+        </form>
+      </div>
+    {/if}
+  </dialog>
+
   <CommandPalette
     bind:this={cmdPaletteRef}
     notes={allNotes}
     hasActiveNote={Boolean(activeNote)}
     onSelectNote={(id) => {
-      if (activeNoteId && activeNoteId !== id) {
+      if (draftNote && draftNote.id !== id) {
+        if (isNoteContentEmpty(draftNote.content)) {
+          discardEmptyDraft(false);
+        } else {
+          void materializeDraftNow();
+        }
+      } else if (activeNoteId && activeNoteId !== id) {
         void flushNoteSave(activeNoteId);
       }
       activeNav = 'all';

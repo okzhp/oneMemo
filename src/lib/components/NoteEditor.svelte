@@ -14,8 +14,19 @@
     type SlashCommandItem,
     type SlashTriggerPayload,
   } from '../editor/slashCommands';
+  import { highlightCode } from '../editor/syntax';
   import { downloadNoteAsMarkdown, downloadNoteAsText } from '../export';
-  import type { EditorBlock, Folder, ImageBlock, Note, TableBlock, TextBlock, TextBlockKind } from '../types';
+  import { MOD_LABEL, SHIFT_MOD_LABEL } from '../platform';
+  import type {
+    CodeBlock,
+    EditorBlock,
+    Folder,
+    ImageBlock,
+    Note,
+    TableBlock,
+    TextBlock,
+    TextBlockKind,
+  } from '../types';
   import RichBlock from './RichBlock.svelte';
   import SlashMenu from './SlashMenu.svelte';
   import TableSizeGrid from './TableSizeGrid.svelte';
@@ -23,8 +34,8 @@
   interface Props {
     note: Note | null;
     folders: Folder[];
-    saveState: 'saved' | 'saving';
     onChangeContent: (noteId: string, content: string) => void;
+    onEnsureNotePersisted?: () => Promise<string | null>;
     onMoveFolder: (noteId: string, folderId: string | null) => void;
     onTogglePin: (noteId: string) => void;
     onSoftDelete: (noteId: string) => void;
@@ -38,8 +49,8 @@
   let {
     note,
     folders,
-    saveState,
     onChangeContent,
+    onEnsureNotePersisted,
     onMoveFolder,
     onTogglePin,
     onSoftDelete,
@@ -57,10 +68,36 @@
   let loadedNoteId = $state<string | null>(null);
   let domRevision = $state(0);
   let activeBlockIdx = $state(0);
+  let selectedRange = $state<{ start: number; end: number } | null>(null);
+  let isDragSelecting = $state(false);
+  let copiedCodeBlockId = $state<string | null>(null);
   let showFormatBar = $state(false);
-  let showExportMenu = $state(false);
   let dragOver = $state(false);
+  let editorSectionEl = $state<HTMLElement | null>(null);
+  let scrollerEl = $state<HTMLDivElement | null>(null);
+  let blocksRootEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+
+  // Mouse cross-block drag selection tracking
+  let dragOriginIdx = -1;
+  let dragOriginY = 0;
+  let dragStartedInsideBlock = false;
+  let dragPointerActive = false;
+  let suppressNextClick = false;
+
+  // Folder picker downward popover state (replaces native <select> whose macOS menu opens upward/centered)
+  let folderMenuOpen = $state(false);
+  let folderBtnEl = $state<HTMLButtonElement | null>(null);
+  let folderPopoverEl = $state<HTMLDivElement | null>(null);
+  let folderFbLeft = $state(16);
+  let folderFbTop = $state(52);
+
+  // More actions (•••) downward popover state (Export, Pin, Delete)
+  let moreMenuOpen = $state(false);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
+  let morePopoverEl = $state<HTMLDivElement | null>(null);
+  let moreFbLeft = $state(16);
+  let moreFbTop = $state(52);
 
   // Document-level Undo / Redo history stacks
   let undoStack = $state<string[]>([]);
@@ -94,11 +131,28 @@
   let toolbarTableFbLeft = $state(16);
   let toolbarTableFbTop = $state(52);
 
-  // Map blockId -> RichBlock component ref for focus & slash token control
+  // Map blockId -> RichBlock / CodeBlock textarea refs for focus & slash token control
   let blockRefs: Record<
     string,
     { focus: (pos?: 'start' | 'end') => void; consumeSlashToken?: () => string } | undefined
   > = {};
+  let codeRefs: Record<string, HTMLTextAreaElement | undefined> = {};
+
+  function isTextBlock(blk: EditorBlock | undefined): blk is TextBlock {
+    return Boolean(blk && blk.type !== 'table' && blk.type !== 'image' && blk.type !== 'code');
+  }
+
+  export function adoptNoteId(oldId: string, newId: string): void {
+    if (loadedNoteId === oldId) {
+      loadedNoteId = newId;
+    }
+  }
+
+  export function focusTitle(): void {
+    if (!note || isTrash) return;
+    selectedRange = null;
+    focusBlock(0, 'end');
+  }
 
   const slashMatch = $derived(matchSlashCommands(slashQuery));
   const slashItems = $derived(slashMatch.items);
@@ -114,7 +168,9 @@
       currentMarkdown = '';
       undoStack = [];
       redoStack = [];
-      showExportMenu = false;
+      selectedRange = null;
+      closeMoreMenu();
+      closeFolderMenu();
       closeSlashMenu();
       closeToolbarTablePicker();
       return;
@@ -128,7 +184,9 @@
       lastHistoryPushAt = 0;
       domRevision += 1;
       activeBlockIdx = 0;
-      showExportMenu = false;
+      selectedRange = null;
+      closeMoreMenu();
+      closeFolderMenu();
       closeSlashMenu();
       closeToolbarTablePicker();
       hydrateImages(blocks);
@@ -180,6 +238,152 @@
     };
   });
 
+  $effect(() => {
+    if (!folderMenuOpen) return;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        folderPopoverEl &&
+        !folderPopoverEl.contains(target) &&
+        folderBtnEl &&
+        !folderBtnEl.contains(target)
+      ) {
+        closeFolderMenu();
+      }
+    };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeFolderMenu();
+        folderBtnEl?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
+  });
+
+  $effect(() => {
+    if (!moreMenuOpen) return;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        morePopoverEl &&
+        !morePopoverEl.contains(target) &&
+        moreBtnEl &&
+        !moreBtnEl.contains(target)
+      ) {
+        closeMoreMenu();
+      }
+    };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMoreMenu();
+        moreBtnEl?.focus();
+      }
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
+  });
+
+  function getSelectedBlocksSlice(): EditorBlock[] {
+    if (!selectedRange || blocks.length === 0) return [];
+    const start = Math.max(0, Math.min(selectedRange.start, blocks.length - 1));
+    const end = Math.max(start, Math.min(selectedRange.end, blocks.length - 1));
+    return blocks.slice(start, end + 1);
+  }
+
+  async function writeClipboardText(text: string): Promise<boolean> {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Fallback for restricted WebView clipboard permissions
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.pointerEvents = 'none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // Multi-block & Full-note selection (Cmd/Ctrl+A & cross-block mouse drag) clipboard & dismiss handlers
+  $effect(() => {
+    if (!selectedRange) return;
+
+    const clearSelectionState = () => {
+      selectedRange = null;
+    };
+
+    const handleCopy = (e: ClipboardEvent) => {
+      if (!note || !selectedRange) return;
+      e.preventDefault();
+      e.clipboardData?.setData('text/plain', blocksToMarkdown(getSelectedBlocksSlice()));
+    };
+
+    const handleCut = (e: ClipboardEvent) => {
+      if (!note || !selectedRange) return;
+      e.preventDefault();
+      e.clipboardData?.setData('text/plain', blocksToMarkdown(getSelectedBlocksSlice()));
+      if (!isTrash) {
+        replaceSelectedRange([]);
+      }
+    };
+
+    const handlePaste = (e: ClipboardEvent) => {
+      if (!note || isTrash || !selectedRange) return;
+      const dt = e.clipboardData;
+      if (!dt) return;
+      e.preventDefault();
+      for (const item of Array.from(dt.items)) {
+        if (item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            const targetIdx = selectedRange.start;
+            replaceSelectedRange([]);
+            activeBlockIdx = Math.min(targetIdx, Math.max(0, blocks.length - 1));
+            void insertImageFile(file);
+            return;
+          }
+        }
+      }
+      const plain = dt.getData('text/plain');
+      const parsed = markdownToBlocks(plain);
+      replaceSelectedRange(parsed);
+    };
+
+    window.addEventListener('pointerdown', clearSelectionState);
+    document.addEventListener('copy', handleCopy);
+    document.addEventListener('cut', handleCut);
+    document.addEventListener('paste', handlePaste);
+    return () => {
+      window.removeEventListener('pointerdown', clearSelectionState);
+      document.removeEventListener('copy', handleCopy);
+      document.removeEventListener('cut', handleCut);
+      document.removeEventListener('paste', handlePaste);
+    };
+  });
+
   function hydrateImages(list: EditorBlock[]): void {
     for (const blk of list) {
       if (blk.type === 'image' && !resolvedImages[blk.src]) {
@@ -195,15 +399,248 @@
   const isTrash = $derived(Boolean(note?.deleted_at));
   const meta = $derived(note ? extractNoteMeta(note.content) : null);
   const canUndo = $derived(undoStack.length > 0 && !isTrash);
-  const canRedo = $derived(redoStack.length > 0 && !isTrash);
 
   const activeTextBlock = $derived.by((): TextBlock | null => {
     const blk = blocks[activeBlockIdx];
-    if (blk && blk.type !== 'table' && blk.type !== 'image') {
-      return blk;
-    }
-    return null;
+    return isTextBlock(blk) ? blk : null;
   });
+
+  const activeIsCodeBlock = $derived(blocks[activeBlockIdx]?.type === 'code');
+
+  const currentFolderLabel = $derived.by(() => {
+    if (!note?.folder_id) return '未分类';
+    return folders.find((f) => f.id === note.folder_id)?.name ?? '未分类';
+  });
+
+  function toggleFolderMenu(): void {
+    if (isTrash || !note) return;
+    if (folderMenuOpen) {
+      closeFolderMenu();
+      return;
+    }
+    closeSlashMenu();
+    closeToolbarTablePicker();
+    closeMoreMenu();
+    if (folderBtnEl && typeof window !== 'undefined') {
+      const rect = folderBtnEl.getBoundingClientRect();
+      const menuWidth = 176;
+      folderFbLeft = Math.max(10, Math.min(rect.left, window.innerWidth - menuWidth - 10));
+      folderFbTop = Math.round(rect.bottom + 6);
+    }
+    folderMenuOpen = true;
+    if (folderPopoverEl && supportsPopover) {
+      try {
+        if (!folderPopoverEl.matches(':popover-open')) {
+          folderPopoverEl.showPopover();
+        }
+      } catch {
+        // Ignore if already open
+      }
+    }
+  }
+
+  function closeFolderMenu(): void {
+    folderMenuOpen = false;
+    if (folderPopoverEl && supportsPopover) {
+      try {
+        if (folderPopoverEl.matches(':popover-open')) {
+          folderPopoverEl.hidePopover();
+        }
+      } catch {
+        // Ignore if already closed
+      }
+    }
+  }
+
+  function toggleMoreMenu(): void {
+    if (isTrash || !note) return;
+    if (moreMenuOpen) {
+      closeMoreMenu();
+      return;
+    }
+    closeSlashMenu();
+    closeToolbarTablePicker();
+    closeFolderMenu();
+    if (moreBtnEl && typeof window !== 'undefined') {
+      const rect = moreBtnEl.getBoundingClientRect();
+      const menuWidth = 192;
+      moreFbLeft = Math.max(
+        10,
+        Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 10)
+      );
+      moreFbTop = Math.round(rect.bottom + 6);
+    }
+    moreMenuOpen = true;
+    if (morePopoverEl && supportsPopover) {
+      try {
+        if (!morePopoverEl.matches(':popover-open')) {
+          morePopoverEl.showPopover();
+        }
+      } catch {
+        // Ignore if already open
+      }
+    }
+  }
+
+  function closeMoreMenu(): void {
+    moreMenuOpen = false;
+    if (morePopoverEl && supportsPopover) {
+      try {
+        if (morePopoverEl.matches(':popover-open')) {
+          morePopoverEl.hidePopover();
+        }
+      } catch {
+        // Ignore if already closed
+      }
+    }
+  }
+
+  function isBlockSelected(idx: number): boolean {
+    return Boolean(selectedRange && idx >= selectedRange.start && idx <= selectedRange.end);
+  }
+
+  function selectAllNote(): void {
+    if (!note || blocks.length === 0) return;
+    closeSlashMenu();
+    closeToolbarTablePicker();
+    closeFolderMenu();
+    closeMoreMenu();
+    window.getSelection()?.removeAllRanges();
+    selectedRange = { start: 0, end: blocks.length - 1 };
+    editorSectionEl?.focus({ preventScroll: true });
+  }
+
+  function replaceSelectedRange(replacement: EditorBlock[], focusPos: 'start' | 'end' = 'end'): void {
+    if (!selectedRange) return;
+    const start = Math.max(0, Math.min(selectedRange.start, blocks.length - 1));
+    const end = Math.max(start, Math.min(selectedRange.end, blocks.length - 1));
+    const removed = blocks.slice(start, end + 1);
+    const copy = [...blocks];
+    copy.splice(start, end - start + 1, ...replacement);
+
+    selectedRange = null;
+
+    if (copy.length === 0) {
+      copy.push({ id: nextBlockId(), type: 'h1', html: '' });
+      copy.push({ id: nextBlockId(), type: 'p', html: '' });
+    } else if (copy.length === 1 && copy[0].type === 'h1') {
+      copy.push({ id: nextBlockId(), type: 'p', html: '' });
+    }
+
+    commit(copy, true);
+
+    for (const blk of removed) {
+      if (blk.type === 'image' && blk.src.startsWith('attachment://')) {
+        const stillReferenced =
+          copy.some((b) => b.type === 'image' && b.src === blk.src) ||
+          undoStack.some((snap) => snap.includes(blk.src));
+        if (!stillReferenced) {
+          void deleteStoredAttachment(blk.src);
+        }
+      }
+    }
+
+    const focusIdx =
+      replacement.length > 0
+        ? Math.min(start + replacement.length - 1, copy.length - 1)
+        : Math.min(start, copy.length - 1);
+    focusBlock(focusIdx, focusPos);
+  }
+
+  function findBlockIdxAtY(clientY: number): number {
+    if (!blocksRootEl || blocks.length === 0) return 0;
+    const nodes = blocksRootEl.querySelectorAll<HTMLElement>('[data-block-idx]');
+    if (nodes.length === 0) return 0;
+
+    let closestIdx = 0;
+    let minDist = Number.POSITIVE_INFINITY;
+    for (const node of nodes) {
+      const idx = Number(node.dataset.blockIdx);
+      const rect = node.getBoundingClientRect();
+      if (clientY >= rect.top && clientY <= rect.bottom) {
+        return idx;
+      }
+      const dist = clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
+      if (dist < minDist) {
+        minDist = dist;
+        closestIdx = idx;
+      }
+    }
+    return closestIdx;
+  }
+
+  function handleScrollerPointerDown(e: PointerEvent): void {
+    if (!note || blocks.length === 0 || e.button !== 0 || e.pointerType !== 'mouse') return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest('button, input, select, a, [popover], dialog')) return;
+
+    const blockEl = target.closest<HTMLElement>('[data-block-idx]');
+    dragOriginIdx = blockEl ? Number(blockEl.dataset.blockIdx) : findBlockIdxAtY(e.clientY);
+    dragOriginY = e.clientY;
+    dragStartedInsideBlock = Boolean(blockEl);
+    dragPointerActive = true;
+    isDragSelecting = false;
+
+    const onWindowMove = (moveEvent: PointerEvent) => {
+      if (!dragPointerActive) return;
+      if ((moveEvent.buttons & 1) === 0) {
+        finishDrag();
+        return;
+      }
+
+      // 拖拽靠近滚动区顶部或底部边缘时自动滚动，方便长文档鼠标拖选全文
+      if (scrollerEl) {
+        const sr = scrollerEl.getBoundingClientRect();
+        if (moveEvent.clientY < sr.top + 36) {
+          scrollerEl.scrollTop -= 16;
+        } else if (moveEvent.clientY > sr.bottom - 36) {
+          scrollerEl.scrollTop += 16;
+        }
+      }
+
+      const hoverIdx = findBlockIdxAtY(moveEvent.clientY);
+      const crossedBlocks = hoverIdx !== dragOriginIdx;
+      const draggedFromWhitespace =
+        !dragStartedInsideBlock && Math.abs(moveEvent.clientY - dragOriginY) > 8;
+
+      if (!isDragSelecting && (crossedBlocks || draggedFromWhitespace)) {
+        isDragSelecting = true;
+        closeSlashMenu();
+        closeToolbarTablePicker();
+        closeFolderMenu();
+        closeMoreMenu();
+      }
+
+      if (isDragSelecting) {
+        window.getSelection()?.removeAllRanges();
+        const start = Math.min(dragOriginIdx, hoverIdx);
+        const end = Math.max(dragOriginIdx, hoverIdx);
+        selectedRange = { start, end };
+      }
+    };
+
+    const finishDrag = () => {
+      if (!dragPointerActive) return;
+      dragPointerActive = false;
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+
+      if (isDragSelecting) {
+        isDragSelecting = false;
+        suppressNextClick = true;
+        setTimeout(() => {
+          suppressNextClick = false;
+        }, 0);
+        editorSectionEl?.focus({ preventScroll: true });
+      }
+    };
+
+    window.addEventListener('pointermove', onWindowMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  }
 
   function commit(nextBlocks: EditorBlock[], bumpRev = false, forceHistory = bumpRev): void {
     const nextMd = blocksToMarkdown(nextBlocks);
@@ -225,6 +662,7 @@
 
   export function undo(): void {
     if (!note || isTrash || undoStack.length === 0) return;
+    selectedRange = null;
     const prevMd = undoStack[undoStack.length - 1];
     undoStack = undoStack.slice(0, -1);
     redoStack = [...redoStack.slice(-(MAX_HISTORY - 1)), currentMarkdown];
@@ -238,6 +676,7 @@
 
   export function redo(): void {
     if (!note || isTrash || redoStack.length === 0) return;
+    selectedRange = null;
     const nextMd = redoStack[redoStack.length - 1];
     redoStack = redoStack.slice(0, -1);
     undoStack = [...undoStack.slice(-(MAX_HISTORY - 1)), currentMarkdown];
@@ -250,10 +689,11 @@
   }
 
   function focusEndOrAppendParagraph(): void {
-    if (isTrash || !note) return;
+    if (isTrash || !note || suppressNextClick) return;
+    selectedRange = null;
     const lastIdx = blocks.length - 1;
     const last = blocks[lastIdx];
-    if (last && last.type !== 'table' && last.type !== 'image') {
+    if (isTextBlock(last)) {
       focusBlock(lastIdx, 'end');
       return;
     }
@@ -263,10 +703,80 @@
   }
 
   function handleEditorKeyDown(e: KeyboardEvent): void {
-    if (isTrash || !note) return;
-    const mod = e.metaKey || e.ctrlKey;
-    if (!mod) return;
+    if (!note) return;
+    const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
     const key = e.key.toLowerCase();
+
+    // Full-note Select All (Cmd/Ctrl + A)
+    if (mod && key === 'a') {
+      const target = e.target as HTMLElement | null;
+      if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) {
+        return;
+      }
+      if (target instanceof HTMLTextAreaElement && target.classList.contains('code-block-textarea')) {
+        const hasText = target.value.length > 0;
+        const alreadyAllCode = target.selectionStart === 0 && target.selectionEnd === target.value.length;
+        if (hasText && !alreadyAllCode) {
+          return;
+        }
+      }
+      e.preventDefault();
+      selectAllNote();
+      return;
+    }
+
+    if (selectedRange) {
+      // 在 Windows WebView2 (Chromium) 中，空原生选区按 Ctrl+C / Ctrl+X 可能不触发 document copy/cut 事件，直接写入剪贴板保证跨平台一致
+      if (mod && key === 'c') {
+        e.preventDefault();
+        void writeClipboardText(blocksToMarkdown(getSelectedBlocksSlice()));
+        return;
+      }
+      if (mod && key === 'x') {
+        e.preventDefault();
+        const text = blocksToMarkdown(getSelectedBlocksSlice());
+        void writeClipboardText(text);
+        if (!isTrash) {
+          replaceSelectedRange([]);
+        }
+        return;
+      }
+      if (mod && key === 'v') {
+        return;
+      }
+      if (!isTrash && (e.key === 'Backspace' || e.key === 'Delete')) {
+        e.preventDefault();
+        replaceSelectedRange([]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        selectedRange = null;
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const targetIdx = selectedRange.start;
+        selectedRange = null;
+        focusBlock(targetIdx, 'start');
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const targetIdx = selectedRange.end;
+        selectedRange = null;
+        focusBlock(Math.min(targetIdx, Math.max(0, blocks.length - 1)), 'end');
+        return;
+      }
+      if (!isTrash && !mod && !e.altKey && e.key.length === 1) {
+        e.preventDefault();
+        const kind: TextBlockKind = selectedRange.start === 0 ? 'h1' : 'p';
+        replaceSelectedRange([{ id: nextBlockId(), type: kind, html: escapeHtml(e.key) }], 'end');
+        return;
+      }
+    }
+
+    if (isTrash || !mod) return;
     if (key === 'z' && !e.shiftKey) {
       e.preventDefault();
       undo();
@@ -281,13 +791,22 @@
     if (!target) return;
     activeBlockIdx = index;
     requestAnimationFrame(() => {
-      blockRefs[target.id]?.focus(pos);
+      if (target.type === 'code') {
+        const ta = codeRefs[target.id];
+        if (ta) {
+          ta.focus();
+          const offset = pos === 'start' ? 0 : ta.value.length;
+          ta.setSelectionRange(offset, offset);
+        }
+      } else {
+        blockRefs[target.id]?.focus(pos);
+      }
     });
   }
 
   function handleTextChange(idx: number, html: string): void {
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    if (!isTextBlock(blk)) return;
     const copy = [...blocks];
     copy[idx] = { ...blk, html };
     commit(copy, false);
@@ -295,8 +814,17 @@
 
   function handleBlockEnter(idx: number, beforeHtml: string, afterHtml: string): void {
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    if (!isTextBlock(blk)) return;
     const copy = [...blocks];
+
+    // 支持行首输入 ``` 或 ```lang 后回车直接转为代码块
+    if (idx > 0 && stripHtmlToText(afterHtml).trim() === '') {
+      const fenceMatch = stripHtmlToText(beforeHtml).trim().match(/^```([a-zA-Z0-9_+-]*)$/);
+      if (fenceMatch) {
+        insertCodeBlockAt(idx, fenceMatch[1] ?? '', '', true);
+        return;
+      }
+    }
 
     // 空待办/列表/引用回车自动退出当前列表模式，回归普通正文（苹果备忘录手感）
     if (
@@ -335,7 +863,7 @@
 
   function handleBackspaceAtStart(idx: number): void {
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    if (!isTextBlock(blk)) return;
     const copy = [...blocks];
 
     // 若是非普通正文块（标题/待办/列表/引用），行首退格先降级为普通正文
@@ -348,10 +876,13 @@
 
     if (idx === 0) return;
     const prev = copy[idx - 1];
-    if (prev.type === 'table' || prev.type === 'image') {
+    if (!isTextBlock(prev)) {
       if (stripHtmlToText(blk.html).trim() === '') {
         copy.splice(idx, 1);
         commit(copy, true);
+        if (prev.type === 'code') {
+          focusBlock(idx - 1, 'end');
+        }
       }
       return;
     }
@@ -368,7 +899,7 @@
     let cursor = idx + step;
     while (cursor >= 0 && cursor < blocks.length) {
       const candidate = blocks[cursor];
-      if (candidate.type !== 'table' && candidate.type !== 'image') {
+      if (isTextBlock(candidate) || candidate.type === 'code') {
         focusBlock(cursor, dir === 'up' ? 'end' : 'start');
         return;
       }
@@ -378,7 +909,7 @@
 
   function handleTransform(idx: number, kind: TextBlockKind, restHtml: string): void {
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    if (!isTextBlock(blk)) return;
     const copy = [...blocks];
     copy[idx] = {
       id: blk.id,
@@ -390,11 +921,182 @@
     focusBlock(idx, 'end');
   }
 
+  function insertCodeBlockAt(idx: number, language = '', initialCode = '', replaceCurrent = false): void {
+    if (isTrash || !note) return;
+    const safeIdx = Math.min(Math.max(idx, 0), Math.max(blocks.length - 1, 0));
+    const codeBlk: CodeBlock = {
+      id: nextBlockId(),
+      type: 'code',
+      language: language.trim(),
+      code: initialCode,
+    };
+    const copy = [...blocks];
+    let targetIdx = safeIdx;
+
+    if (replaceCurrent && safeIdx > 0) {
+      copy.splice(safeIdx, 1, codeBlk);
+      targetIdx = safeIdx;
+    } else {
+      copy.splice(safeIdx + 1, 0, codeBlk);
+      targetIdx = safeIdx + 1;
+    }
+
+    if (targetIdx === copy.length - 1) {
+      copy.push({ id: nextBlockId(), type: 'p', html: '' });
+    }
+    commit(copy, true);
+    focusBlock(targetIdx, 'end');
+  }
+
+  function toggleActiveCodeBlock(): void {
+    if (isTrash || !note) return;
+    const idx = Math.min(Math.max(activeBlockIdx, 0), Math.max(blocks.length - 1, 0));
+    const blk = blocks[idx];
+    if (!blk) {
+      insertCodeBlockAt(0);
+      return;
+    }
+    if (blk.type === 'code') {
+      // 取消代码块：还原为普通正文块
+      const lines = blk.code.split('\n');
+      const restored: TextBlock[] = lines.map((line) => ({
+        id: nextBlockId(),
+        type: 'p',
+        html: escapeHtml(line),
+      }));
+      const copy = [...blocks];
+      copy.splice(idx, 1, ...(restored.length > 0 ? restored : [{ id: nextBlockId(), type: 'p', html: '' } satisfies TextBlock]));
+      commit(copy, true);
+      focusBlock(idx, 'end');
+      return;
+    }
+    if (isTextBlock(blk)) {
+      const plain = stripHtmlToText(blk.html);
+      const replaceCurrent = idx > 0;
+      insertCodeBlockAt(idx, '', plain, replaceCurrent);
+      return;
+    }
+    insertCodeBlockAt(idx, '', '', false);
+  }
+
+  function updateCodeBlock(idx: number, patch: Partial<Pick<CodeBlock, 'language' | 'code'>>): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type !== 'code') return;
+    const copy = [...blocks];
+    copy[idx] = { ...blk, ...patch };
+    commit(copy, false);
+  }
+
+  function handleCodeKeyDown(idx: number, e: KeyboardEvent): void {
+    const blk = blocks[idx];
+    if (!blk || blk.type !== 'code' || isTrash) return;
+    const ta = e.currentTarget as HTMLTextAreaElement;
+    const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
+
+    if (mod && e.key === 'Enter') {
+      e.preventDefault();
+      if (idx + 1 < blocks.length) {
+        handleNavigate(idx, 'down');
+      } else {
+        const copy = [...blocks, { id: nextBlockId(), type: 'p', html: '' } satisfies TextBlock];
+        commit(copy, true);
+        focusBlock(copy.length - 1, 'start');
+      }
+      return;
+    }
+
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = blk.code;
+
+      if (!e.shiftKey) {
+        const next = `${val.slice(0, start)}  ${val.slice(end)}`;
+        updateCodeBlock(idx, { code: next });
+        requestAnimationFrame(() => {
+          ta.setSelectionRange(start + 2, start + 2);
+        });
+      } else {
+        const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+        const prefix = val.slice(lineStart, lineStart + 2);
+        const removeLen = prefix === '  ' ? 2 : prefix.startsWith(' ') || prefix.startsWith('\t') ? 1 : 0;
+        if (removeLen > 0) {
+          const next = val.slice(0, lineStart) + val.slice(lineStart + removeLen);
+          updateCodeBlock(idx, { code: next });
+          requestAnimationFrame(() => {
+            ta.setSelectionRange(Math.max(lineStart, start - removeLen), Math.max(lineStart, end - removeLen));
+          });
+        }
+      }
+      return;
+    }
+
+    if (e.key === 'Enter' && !mod && !e.shiftKey) {
+      // 自动继承当前行缩进
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = blk.code;
+      const lineStart = val.lastIndexOf('\n', start - 1) + 1;
+      const currentLine = val.slice(lineStart, start);
+      const indentMatch = currentLine.match(/^([ \t]+)/);
+      if (indentMatch) {
+        e.preventDefault();
+        const indent = indentMatch[1];
+        const next = `${val.slice(0, start)}\n${indent}${val.slice(end)}`;
+        updateCodeBlock(idx, { code: next });
+        requestAnimationFrame(() => {
+          const pos = start + 1 + indent.length;
+          ta.setSelectionRange(pos, pos);
+        });
+      }
+      return;
+    }
+
+    if (e.key === 'Backspace' && blk.code === '' && ta.selectionStart === 0 && ta.selectionEnd === 0) {
+      e.preventDefault();
+      const copy = [...blocks];
+      copy[idx] = { id: blk.id, type: 'p', html: '' };
+      commit(copy, true);
+      focusBlock(idx, 'start');
+      return;
+    }
+
+    if (e.key === 'ArrowUp' && ta.selectionStart === ta.selectionEnd) {
+      const before = blk.code.slice(0, ta.selectionStart);
+      if (!before.includes('\n')) {
+        e.preventDefault();
+        handleNavigate(idx, 'up');
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown' && ta.selectionStart === ta.selectionEnd) {
+      const after = blk.code.slice(ta.selectionEnd);
+      if (!after.includes('\n')) {
+        e.preventDefault();
+        handleNavigate(idx, 'down');
+      }
+    }
+  }
+
+  async function copyCodeBlock(blk: CodeBlock): Promise<void> {
+    const ok = await writeClipboardText(blk.code);
+    if (ok) {
+      copiedCodeBlockId = blk.id;
+      setTimeout(() => {
+        if (copiedCodeBlockId === blk.id) copiedCodeBlockId = null;
+      }, 1600);
+    } else {
+      onNotify('复制失败，请手动选中复制');
+    }
+  }
+
   function setActiveBlockType(kind: TextBlockKind): void {
     if (isTrash || !note) return;
     const idx = Math.min(Math.max(activeBlockIdx, 0), Math.max(blocks.length - 1, 0));
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') {
+    if (!isTextBlock(blk)) {
       const inserted: TextBlock = {
         id: nextBlockId(),
         type: kind,
@@ -472,13 +1174,13 @@
     lines: string[]
   ): void {
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') return;
+    if (!isTextBlock(blk)) return;
 
     const copy = [...blocks];
     const hasBefore = stripHtmlToText(beforeHtml).trim() !== '';
     const hasAfter = stripHtmlToText(afterHtml).trim() !== '';
 
-    // 空块直接按 Markdown 解析为多块（支持粘贴待办清单、标题、列表或表格）
+    // 空块直接按 Markdown 解析为多块（支持粘贴待办清单、标题、列表、代码块或表格）
     if (!hasBefore && !hasAfter) {
       const parsed = markdownToBlocks(lines.join('\n'));
       const insertList = idx === 0 && parsed[0]?.type === 'p'
@@ -488,7 +1190,7 @@
       commit(copy, true);
       const lastIdx = idx + insertList.length - 1;
       const lastBlk = copy[lastIdx];
-      if (lastBlk && lastBlk.type !== 'table' && lastBlk.type !== 'image') {
+      if (isTextBlock(lastBlk) || lastBlk?.type === 'code') {
         focusBlock(lastIdx, 'end');
       }
       return;
@@ -501,7 +1203,7 @@
     const extraBlocks = restLines.length > 0 ? markdownToBlocks(restLines.join('\n')) : [];
     if (extraBlocks.length > 0 && hasAfter) {
       const tail = extraBlocks[extraBlocks.length - 1];
-      if (tail.type !== 'table' && tail.type !== 'image') {
+      if (isTextBlock(tail)) {
         extraBlocks[extraBlocks.length - 1] = { ...tail, html: tail.html + afterHtml };
       } else {
         extraBlocks.push({ id: nextBlockId(), type: 'p', html: afterHtml });
@@ -516,7 +1218,7 @@
     commit(copy, true);
     const focusIdx = idx + extraBlocks.length;
     const focusTarget = copy[focusIdx];
-    if (focusTarget && focusTarget.type !== 'table' && focusTarget.type !== 'image') {
+    if (isTextBlock(focusTarget) || focusTarget?.type === 'code') {
       focusBlock(focusIdx, 'end');
     }
   }
@@ -662,7 +1364,7 @@
 
     const idx = slashBlockIdx;
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') {
+    if (!isTextBlock(blk)) {
       closeSlashMenu();
       return;
     }
@@ -676,6 +1378,19 @@
       commit(copy, true);
       activeBlockIdx = idx;
       fileInputEl?.click();
+      return;
+    }
+
+    if (item.id === 'code') {
+      const isRemainingEmpty = stripHtmlToText(cleanedHtml).trim() === '';
+      if (isRemainingEmpty && idx > 0) {
+        insertCodeBlockAt(idx, '', '', true);
+      } else {
+        const copy = [...blocks];
+        copy[idx] = { ...blk, html: cleanedHtml };
+        blocks = copy;
+        insertCodeBlockAt(idx, '', '', false);
+      }
       return;
     }
 
@@ -694,7 +1409,7 @@
   function confirmSlashTable(rows: number, cols: number): void {
     const idx = slashBlockIdx;
     const blk = blocks[idx];
-    if (!blk || blk.type === 'table' || blk.type === 'image') {
+    if (!isTextBlock(blk)) {
       closeSlashMenu();
       insertTable(rows, cols);
       return;
@@ -728,14 +1443,10 @@
   }
 
   function buildTableBlock(rows: number, cols: number): TableBlock {
-    const headerRow = Array.from({ length: cols }, (_, c) => `列 ${c + 1}`);
-    const bodyRows = Array.from({ length: Math.max(0, rows - 1) }, () =>
-      Array.from({ length: cols }, () => '')
-    );
     return {
       id: nextBlockId(),
       type: 'table',
-      rows: [headerRow, ...bodyRows],
+      rows: Array.from({ length: rows }, () => Array.from({ length: cols }, () => '')),
     };
   }
 
@@ -894,7 +1605,8 @@
       return;
     }
     try {
-      const saved = await processAndStoreImage(note.id, file);
+      const targetNoteId = (onEnsureNotePersisted ? await onEnsureNotePersisted() : note.id) ?? note.id;
+      const saved = await processAndStoreImage(targetNoteId, file);
       const resolvedUrl = await resolveImageSrc(saved.src);
       resolvedImages = { ...resolvedImages, [saved.src]: resolvedUrl };
 
@@ -981,8 +1693,10 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={editorSectionEl}
+  tabindex="-1"
   aria-label="备忘录编辑器"
-  class="flex-1 min-w-0 flex flex-col h-full relative"
+  class="flex-1 min-w-0 flex flex-col h-full relative outline-none"
   style="background: var(--m-editor);"
   onkeydown={handleEditorKeyDown}
   ondragover={(e) => {
@@ -1029,7 +1743,7 @@
     <div class="flex items-center gap-2 min-w-0">
       <button
         type="button"
-        class="md:hidden touch-btn inline-flex items-center gap-0.5 pr-1.5 rounded-lg text-xs font-medium cursor-pointer"
+        class="min-[560px]:hidden touch-btn inline-flex items-center gap-0.5 pr-1.5 rounded-lg text-xs font-medium cursor-pointer"
         style="color: var(--m-accent);"
         onclick={onBackMobile}
       >
@@ -1040,67 +1754,98 @@
       </button>
 
       {#if note}
-        <select
-          aria-label="选择文件夹"
+        <!-- Downward Folder Picker Dropdown (Popover API + CSS Anchor Positioning per Modern Web Guidance) -->
+        <button
+          bind:this={folderBtnEl}
+          type="button"
           disabled={isTrash}
-          value={note.folder_id ?? ''}
-          class="text-xs px-2 py-1 rounded-md outline-none cursor-pointer max-w-[128px] truncate"
-          style="background: var(--m-hover); color: var(--m-muted);"
-          onchange={(e) => {
-            const val = (e.currentTarget as HTMLSelectElement).value;
-            onMoveFolder(note.id, val || null);
-          }}
+          data-keep-draft="true"
+          aria-label="选择文件夹"
+          aria-expanded={folderMenuOpen}
+          class="folder-picker-anchor inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md outline-none cursor-pointer max-w-[160px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
+          style="background: {folderMenuOpen ? 'var(--m-active)' : 'var(--m-hover)'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
+          onclick={toggleFolderMenu}
         >
-          <option value="">未分类</option>
-          {#each folders as f (f.id)}
-            <option value={f.id}>{f.name}</option>
-          {/each}
-        </select>
+          <span class="truncate">{currentFolderLabel}</span>
+          {#if !isTrash}
+            <svg
+              aria-hidden="true"
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              class="shrink-0 transition-transform duration-150 {folderMenuOpen ? 'rotate-180' : ''}"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          {/if}
+        </button>
 
-        <span class="hidden lg:inline text-xs truncate" style="color: var(--m-muted);">
-          {isTrash ? '废纸篓只读' : saveState === 'saving' ? '正在保存...' : `v${note.version} · 已落盘`}
-        </span>
+        <div
+          bind:this={folderPopoverEl}
+          data-keep-draft="true"
+          popover="manual"
+          class="folder-picker-popover rounded-xl border shadow-xl overflow-hidden"
+          class:folder-picker-popover-open={folderMenuOpen}
+          style="
+            --folder-fb-left: {folderFbLeft}px;
+            --folder-fb-top: {folderFbTop}px;
+            background: var(--m-card);
+            border-color: var(--m-border);
+          "
+        >
+          <div class="w-44 max-h-64 overflow-y-auto thin-scroll p-1 space-y-0.5 text-xs">
+            <button
+              type="button"
+              class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+              style="background: {!note.folder_id ? 'var(--m-active)' : 'transparent'}; color: {!note.folder_id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+              onclick={() => {
+                closeFolderMenu();
+                onMoveFolder(note.id, null);
+              }}
+            >
+              <span class="truncate">未分类</span>
+              {#if !note.folder_id}
+                <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              {/if}
+            </button>
+            {#each folders as f (f.id)}
+              <button
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                style="background: {note.folder_id === f.id ? 'var(--m-active)' : 'transparent'}; color: {note.folder_id === f.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+                onclick={() => {
+                  closeFolderMenu();
+                  onMoveFolder(note.id, f.id);
+                }}
+              >
+                <span class="truncate">{f.name}</span>
+                {#if note.folder_id === f.id}
+                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        {#if isTrash}
+          <span class="text-xs truncate" style="color: var(--m-muted);">废纸篓只读</span>
+        {/if}
       {/if}
     </div>
 
     {#if note && !isTrash}
       <div class="flex items-center gap-0.5 sm:gap-1">
-        <!-- Undo / Redo (Desktop inline; mobile puts Undo on bottom thumb bar) -->
-        <button
-          type="button"
-          disabled={!canUndo}
-          class="hidden md:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
-          style="color: var(--m-muted);"
-          title="撤销 (⌘Z)"
-          aria-label="撤销"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={undo}
-        >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-            <polyline points="9 14 4 9 9 4" />
-            <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          disabled={!canRedo}
-          class="hidden md:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-default"
-          style="color: var(--m-muted);"
-          title="重做 (⌘⇧Z)"
-          aria-label="重做"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={redo}
-        >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-            <polyline points="15 14 20 9 15 4" />
-            <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
-          </svg>
-        </button>
-
         <!-- Aa Format Panel Toggle (Desktop inline; mobile puts it on bottom thumb bar) -->
         <button
           type="button"
-          class="hidden md:inline-flex px-2 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+          class="hidden min-[560px]:inline-flex px-2 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
           style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-muted)'};"
           title="排版格式（多级标题 / 加粗 / 斜体 / 列表）"
           onmousedown={(e) => e.preventDefault()}
@@ -1111,7 +1856,7 @@
 
         <button
           type="button"
-          class="hidden md:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer"
+          class="hidden min-[560px]:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer"
           style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-muted)'};"
           title="待办清单"
           aria-label="待办清单"
@@ -1127,7 +1872,7 @@
         <button
           bind:this={toolbarTableBtnEl}
           type="button"
-          class="hidden md:inline-flex toolbar-table-anchor p-1.5 rounded-lg transition-colors cursor-pointer"
+          class="hidden min-[560px]:inline-flex toolbar-table-anchor p-1.5 rounded-lg transition-colors cursor-pointer"
           style="background: {toolbarTableOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {toolbarTableOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
           title="插入表格（选择行列数，或输入 /table）"
           aria-label="插入表格"
@@ -1147,6 +1892,7 @@
         <!-- Viewport-aware Toolbar Table Size Picker Popover -->
         <div
           bind:this={toolbarTablePopoverEl}
+          data-keep-draft="true"
           popover="manual"
           role="dialog"
           tabindex="-1"
@@ -1177,7 +1923,7 @@
 
         <button
           type="button"
-          class="hidden md:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer"
+          class="hidden min-[560px]:inline-flex p-1.5 rounded-lg transition-colors cursor-pointer"
           style="color: var(--m-muted);"
           title="插入图片（也可直接粘贴或拖拽图片）"
           aria-label="插入图片"
@@ -1190,87 +1936,117 @@
           </svg>
         </button>
 
-        <span class="hidden md:inline-block w-px h-4 mx-1" style="background: var(--m-border);"></span>
+        <span class="hidden min-[560px]:inline-block w-px h-4 mx-1" style="background: var(--m-border);"></span>
 
-        <!-- Export Note Dropdown -->
-        <div class="relative">
-          <button
-            type="button"
-            class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
-            style="background: {showExportMenu ? 'var(--m-hover)' : 'transparent'}; color: var(--m-muted);"
-            title="导出当前备忘录"
-            aria-label="导出当前备忘录"
-            aria-expanded={showExportMenu}
-            onclick={() => (showExportMenu = !showExportMenu)}
-          >
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </svg>
-          </button>
+        <!-- More Actions Button (•••): Pin / Export / Delete -->
+        <button
+          bind:this={moreBtnEl}
+          type="button"
+          data-keep-draft="true"
+          class="more-menu-anchor touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
+          style="background: {moreMenuOpen ? 'var(--m-hover)' : 'transparent'}; color: {moreMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
+          title="更多操作"
+          aria-label="更多操作"
+          aria-expanded={moreMenuOpen}
+          onclick={toggleMoreMenu}
+        >
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="1.8" />
+            <circle cx="12" cy="12" r="1.8" />
+            <circle cx="19" cy="12" r="1.8" />
+          </svg>
+        </button>
 
-          {#if showExportMenu}
-            <div
-              class="absolute right-0 top-full mt-1 w-44 rounded-xl border p-1 shadow-xl z-40 text-xs"
-              style="background: var(--m-card); border-color: var(--m-border);"
+        <div
+          bind:this={morePopoverEl}
+          data-keep-draft="true"
+          popover="manual"
+          class="more-menu-popover rounded-xl border shadow-xl overflow-hidden"
+          class:more-menu-popover-open={moreMenuOpen}
+          style="
+            --more-fb-left: {moreFbLeft}px;
+            --more-fb-top: {moreFbTop}px;
+            background: var(--m-card);
+            border-color: var(--m-border);
+          "
+        >
+          <div class="w-48 p-1 space-y-0.5 text-xs">
+            <button
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+              style="color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-fg)'};"
+              onclick={() => {
+                closeMoreMenu();
+                onTogglePin(note.id);
+              }}
             >
-              <button
-                type="button"
-                class="w-full px-2.5 py-2 rounded-lg text-left cursor-pointer hover:opacity-80"
-                style="color: var(--m-fg);"
-                onclick={() => {
-                  downloadNoteAsMarkdown(note);
-                  showExportMenu = false;
-                  onNotify('已导出 Markdown 文件');
-                }}
-              >
-                导出为 Markdown (.md)
-              </button>
-              <button
-                type="button"
-                class="w-full px-2.5 py-2 rounded-lg text-left cursor-pointer hover:opacity-80"
-                style="color: var(--m-fg);"
-                onclick={() => {
-                  downloadNoteAsText(note);
-                  showExportMenu = false;
-                  onNotify('已导出纯文本文件');
-                }}
-              >
-                导出为纯文本 (.txt)
-              </button>
-            </div>
-          {/if}
+              <span class="flex items-center gap-2">
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M12 17v5" />
+                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                </svg>
+                <span>{note.is_pinned ? '取消置顶' : '置顶备忘录'}</span>
+              </span>
+              <span class="text-[11px] opacity-55">{MOD_LABEL}P</span>
+            </button>
+
+            <button
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+              style="color: var(--m-fg);"
+              onclick={() => {
+                downloadNoteAsMarkdown(note);
+                closeMoreMenu();
+                onNotify('已导出 Markdown 文件');
+              }}
+            >
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>导出 Markdown (.md)</span>
+            </button>
+
+            <button
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+              style="color: var(--m-fg);"
+              onclick={() => {
+                downloadNoteAsText(note);
+                closeMoreMenu();
+                onNotify('已导出纯文本文件');
+              }}
+            >
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="8" y1="13" x2="16" y2="13" />
+                <line x1="8" y1="17" x2="13" y2="17" />
+              </svg>
+              <span>导出纯文本 (.txt)</span>
+            </button>
+
+            <div class="my-1 border-t" style="border-color: var(--m-border);"></div>
+
+            <button
+              type="button"
+              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+              style="color: var(--m-danger);"
+              onclick={() => {
+                closeMoreMenu();
+                onSoftDelete(note.id);
+              }}
+            >
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6M14 11v6" />
+              </svg>
+              <span>移至最近删除</span>
+            </button>
+          </div>
         </div>
-
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
-          style="background: {note.is_pinned ? 'var(--m-accent-soft)' : 'transparent'}; color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-muted)'};"
-          title="置顶 / 取消置顶 (⌘P)"
-          aria-label="置顶或取消置顶"
-          onclick={() => onTogglePin(note.id)}
-        >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-            <path d="M12 17v5" />
-            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-          </svg>
-        </button>
-
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
-          style="color: var(--m-muted);"
-          title="移至最近删除"
-          aria-label="移至最近删除"
-          onclick={() => onSoftDelete(note.id)}
-        >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-            <polyline points="3 6 5 6 21 6" />
-            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-            <path d="M10 11v6M14 11v6" />
-          </svg>
-        </button>
       </div>
     {:else if note && isTrash}
       <div class="flex items-center gap-1.5">
@@ -1294,14 +2070,14 @@
     {/if}
   </header>
 
-  <!-- Progressive Disclosure Apple Notes-style Format Strip (Aa) -->
+  <!-- Progressive Disclosure Apple Notes-style Format Strip (Aa, wraps cleanly when narrow) -->
   {#if note && !isTrash && showFormatBar}
     <div
-      class="px-4 py-2 border-b flex items-center gap-1.5 overflow-x-auto thin-scroll shrink-0 text-xs"
+      class="px-3.5 py-2 border-b flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-xs"
       style="background: var(--m-sidebar); border-color: var(--m-border);"
     >
       <!-- Block Heading / Paragraph Levels -->
-      <div class="flex items-center gap-1 pr-2 border-r shrink-0" style="border-color: var(--m-border);">
+      <div class="flex flex-wrap items-center gap-1 pr-2 border-r" style="border-color: var(--m-border);">
         {#each [
           { kind: 'h1' as const, label: '标题' },
           { kind: 'h2' as const, label: '副标题' },
@@ -1321,12 +2097,12 @@
       </div>
 
       <!-- Inline Text Formatting -->
-      <div class="flex items-center gap-1 pr-2 border-r shrink-0" style="border-color: var(--m-border);">
+      <div class="flex flex-wrap items-center gap-1 pr-2 border-r" style="border-color: var(--m-border);">
         <button
           type="button"
           class="w-7 h-7 rounded-md font-bold cursor-pointer hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="加粗 (⌘B)"
+          title="加粗 ({MOD_LABEL}B)"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('bold')}
         >
@@ -1336,7 +2112,7 @@
           type="button"
           class="w-7 h-7 rounded-md italic cursor-pointer hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="斜体 (⌘I)"
+          title="斜体 ({MOD_LABEL}I)"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('italic')}
         >
@@ -1346,7 +2122,7 @@
           type="button"
           class="w-7 h-7 rounded-md underline cursor-pointer hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="下划线 (⌘U)"
+          title="下划线 ({MOD_LABEL}U)"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('underline')}
         >
@@ -1356,7 +2132,7 @@
           type="button"
           class="w-7 h-7 rounded-md line-through cursor-pointer hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="删除线 (⌘⇧X)"
+          title="删除线 ({SHIFT_MOD_LABEL}X)"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('strikeThrough')}
         >
@@ -1366,7 +2142,7 @@
           type="button"
           class="px-2 h-7 rounded-md font-mono cursor-pointer hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="等宽代码 (⌘E)"
+          title="等宽代码 ({MOD_LABEL}E)"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('code')}
         >
@@ -1374,8 +2150,8 @@
         </button>
       </div>
 
-      <!-- List & Quote Controls -->
-      <div class="flex items-center gap-1 shrink-0">
+      <!-- List, Quote & Code Block Controls -->
+      <div class="flex flex-wrap items-center gap-1">
         {#each [
           { kind: 'bullet' as const, label: '• 列表' },
           { kind: 'numbered' as const, label: '1. 编号' },
@@ -1391,6 +2167,16 @@
             {item.label}
           </button>
         {/each}
+        <button
+          type="button"
+          class="px-2 py-1 rounded-md font-mono transition-colors cursor-pointer"
+          style="background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          title="代码块（/code 或输入 ``` 后按空格/回车）"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={toggleActiveCodeBlock}
+        >
+          &lt;/&gt; 代码块
+        </button>
       </div>
     </div>
   {/if}
@@ -1409,12 +2195,15 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    class="editor-scroller flex-1 overflow-y-auto thin-scroll px-5 sm:px-12 py-7"
+    bind:this={scrollerEl}
+    class="editor-scroller flex-1 overflow-y-auto thin-scroll px-5 sm:px-9 py-6"
+    onpointerdown={handleScrollerPointerDown}
     onscroll={() => {
       if (slashOpen) closeSlashMenu();
     }}
     onclick={(e) => {
-      if (showExportMenu) showExportMenu = false;
+      if (moreMenuOpen) closeMoreMenu();
+      if (suppressNextClick) return;
       if (e.target === e.currentTarget) {
         focusEndOrAppendParagraph();
       }
@@ -1443,7 +2232,7 @@
         </button>
       </div>
     {:else}
-      <div class="max-w-[680px] mx-auto w-full">
+      <div class="w-full">
         <!-- Apple Notes Date & Word Count Meta -->
         <div class="text-xs mb-4 flex items-center justify-between" style="color: var(--m-muted);">
           <span>{isTrash ? '已删除 · ' : ''}{formatFullDate(note.updated_at)}</span>
@@ -1451,38 +2240,36 @@
         </div>
 
         <!-- Structured Rich Blocks -->
-        <div class="space-y-1.5">
+        <div
+          bind:this={blocksRootEl}
+          class="space-y-1.5"
+          class:select-none={isDragSelecting}
+        >
           {#each blocks as block, idx (block.id)}
+            <div
+              data-block-idx={idx}
+              class:block-item-selected={isBlockSelected(idx)}
+            >
             {#if block.type === 'table'}
-              <!-- Interactive Table Block (Zebra Striped Style) -->
+              <!-- Interactive Plain Grid Table Block (No Header Styling, Visible Column Lines) -->
               <div
-                class="my-3.5 rounded-xl border overflow-hidden group"
-                style="border-color: var(--m-border); background: var(--m-editor);"
+                class="table-block-card my-3.5 rounded-xl border overflow-hidden group"
+                style="border-color: var(--m-table-border); background: var(--m-editor);"
               >
                 <div class="overflow-x-auto thin-scroll">
                   <table class="w-full border-collapse text-sm">
                     <tbody>
                       {#each block.rows as row, rIdx}
-                        {@const isHeader = rIdx === 0}
                         {@const isLastRow = rIdx === block.rows.length - 1}
-                        {@const isStriped = !isHeader && rIdx % 2 === 0}
-                        <tr
-                          style="background: {isHeader
-                            ? 'var(--m-table-head)'
-                            : isStriped
-                              ? 'color-mix(in srgb, var(--m-table-head) 58%, transparent)'
-                              : 'transparent'};"
-                        >
+                        <tr>
                           {#each row as cellHtml, cIdx}
+                            {@const isLastCol = cIdx === row.length - 1}
                             <td
                               class="px-3 py-2 align-top min-w-[96px]"
                               style="
-                                border-bottom: {isHeader
-                                  ? '1px solid var(--m-border)'
-                                  : isLastRow
-                                    ? 'none'
-                                    : '1px solid color-mix(in srgb, var(--m-border) 60%, transparent)'};
-                                font-weight: {isHeader ? '600' : '400'};
+                                border-right: {isLastCol ? 'none' : '1px solid var(--m-table-border)'};
+                                border-bottom: {isLastRow ? 'none' : '1px solid var(--m-table-border)'};
+                                font-weight: 400;
                                 color: var(--m-fg);
                               "
                             >
@@ -1491,9 +2278,12 @@
                                 html={cellHtml}
                                 revision={domRevision}
                                 disabled={isTrash}
-                                placeholder={isHeader ? `列 ${cIdx + 1}` : ''}
+                                placeholder=""
                                 className="text-xs leading-relaxed"
-                                onFocus={() => (activeBlockIdx = idx)}
+                                onFocus={() => {
+                                  selectedRange = null;
+                                  activeBlockIdx = idx;
+                                }}
                                 onChange={(nextHtml) => updateTableCell(idx, rIdx, cIdx, nextHtml)}
                                 onTab={(shift) => handleTableCellTab(idx, rIdx, cIdx, shift)}
                               />
@@ -1569,6 +2359,80 @@
                   </div>
                 {/if}
               </div>
+            {:else if block.type === 'code'}
+              <!-- Code Block (Monospace, Indentation, Language Tag & Copy) -->
+              <div
+                class="code-block-card my-3 rounded-xl border overflow-hidden group"
+                style="border-color: var(--m-border); background: var(--m-code-block-bg);"
+              >
+                <div
+                  class="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs"
+                  style="border-color: var(--m-border); color: var(--m-muted);"
+                >
+                  <input
+                    type="text"
+                    list="onememo-code-langs"
+                    disabled={isTrash}
+                    value={block.language}
+                    aria-label="代码语言"
+                    placeholder="plain text"
+                    class="bg-transparent outline-none font-mono text-[11px] w-28"
+                    style="color: var(--m-muted);"
+                    onfocus={() => {
+                      selectedRange = null;
+                      activeBlockIdx = idx;
+                    }}
+                    oninput={(e) =>
+                      updateCodeBlock(idx, { language: (e.currentTarget as HTMLInputElement).value })
+                    }
+                  />
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="px-2 py-0.5 rounded text-[11px] cursor-pointer transition-opacity hover:opacity-80"
+                      style="background: var(--m-hover); color: {copiedCodeBlockId === block.id ? 'var(--m-success)' : 'var(--m-muted)'};"
+                      onmousedown={(e) => e.preventDefault()}
+                      onclick={() => void copyCodeBlock(block)}
+                    >
+                      {copiedCodeBlockId === block.id ? '已复制' : '复制'}
+                    </button>
+                    {#if !isTrash}
+                      <button
+                        type="button"
+                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-1.5 py-0.5 rounded text-[11px] cursor-pointer transition-opacity"
+                        style="color: var(--m-danger);"
+                        onmousedown={(e) => e.preventDefault()}
+                        onclick={() => deleteBlock(idx)}
+                      >
+                        删除
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                <div class="code-block-editor thin-scroll">
+                  <pre class="code-block-highlight" aria-hidden="true">{@html highlightCode(block.code, block.language)}{block.code.endsWith('\n') ? ' ' : ''}</pre>
+                  <textarea
+                    bind:this={codeRefs[block.id]}
+                    value={block.code}
+                    readonly={isTrash}
+                    rows="2"
+                    spellcheck="false"
+                    autocapitalize="off"
+                    autocomplete="off"
+                    aria-label="代码块内容"
+                    placeholder="输入代码...（Tab 缩进，⌘/Ctrl + Enter 退出代码块）"
+                    class="code-block-textarea block w-full h-full"
+                    onfocus={() => {
+                      selectedRange = null;
+                      activeBlockIdx = idx;
+                    }}
+                    oninput={(e) =>
+                      updateCodeBlock(idx, { code: (e.currentTarget as HTMLTextAreaElement).value })
+                    }
+                    onkeydown={(e) => handleCodeKeyDown(idx, e)}
+                  ></textarea>
+                </div>
+              </div>
             {:else if block.type === 'image'}
               <!-- Local Inline Image Block -->
               <figure class="my-3 {imageWidthClass(block.size)} group">
@@ -1639,7 +2503,10 @@
                     placeholder={blockPlaceholder(idx, block.type)}
                     className="block-body {block.checked ? 'todo-done' : ''}"
                     allowSlashMenu={!isTrash}
-                    onFocus={() => (activeBlockIdx = idx)}
+                    onFocus={() => {
+                      selectedRange = null;
+                      activeBlockIdx = idx;
+                    }}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
@@ -1663,7 +2530,10 @@
                     placeholder="列表项..."
                     className="block-body"
                     allowSlashMenu={!isTrash}
-                    onFocus={() => (activeBlockIdx = idx)}
+                    onFocus={() => {
+                      selectedRange = null;
+                      activeBlockIdx = idx;
+                    }}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
@@ -1689,7 +2559,10 @@
                     placeholder="编号项..."
                     className="block-body"
                     allowSlashMenu={!isTrash}
-                    onFocus={() => (activeBlockIdx = idx)}
+                    onFocus={() => {
+                      selectedRange = null;
+                      activeBlockIdx = idx;
+                    }}
                     onChange={(h) => handleTextChange(idx, h)}
                     onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                     onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
@@ -1711,18 +2584,23 @@
                 className={blockClassName(block.type)}
                 allowMarkdownShortcuts={idx > 0}
                 allowSlashMenu={!isTrash}
-                onFocus={() => (activeBlockIdx = idx)}
+                onFocus={() => {
+                  selectedRange = null;
+                  activeBlockIdx = idx;
+                }}
                 onChange={(h) => handleTextChange(idx, h)}
                 onEnter={(b, a) => handleBlockEnter(idx, b, a)}
                 onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
                 onNavigate={(d) => handleNavigate(idx, d)}
                 onTransform={(k, r) => handleTransform(idx, k, r)}
+                onTransformCodeBlock={(lang) => insertCodeBlockAt(idx, lang, '', true)}
                 onPasteImage={(f) => void insertImageFile(f)}
                 onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
                 onSlashChange={(p) => handleSlashChange(idx, p)}
                 onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
               />
             {/if}
+            </div>
           {/each}
         </div>
 
@@ -1757,24 +2635,31 @@
           class="min-h-[110px] cursor-text"
           onclick={focusEndOrAppendParagraph}
         ></div>
-
-        <!-- Subtle Shortcut Hint Footer (Desktop) -->
-        <div class="hidden md:flex mt-4 pt-4 text-xs opacity-60 flex-wrap gap-x-4 gap-y-1" style="color: var(--m-muted);">
-          <span>/ 快捷插入表格与格式</span>
-          <span>/table 3x4 指定行列</span>
-          <span># / ## / ### 多级标题</span>
-          <span>[] 待办清单</span>
-          <span>⌘B/I/U 行内样式</span>
-          <span>⌘Z 撤销</span>
-        </div>
       </div>
+
+      <datalist id="onememo-code-langs">
+        <option value="plaintext"></option>
+        <option value="typescript"></option>
+        <option value="javascript"></option>
+        <option value="python"></option>
+        <option value="rust"></option>
+        <option value="go"></option>
+        <option value="java"></option>
+        <option value="sql"></option>
+        <option value="bash"></option>
+        <option value="json"></option>
+        <option value="html"></option>
+        <option value="css"></option>
+        <option value="markdown"></option>
+        <option value="yaml"></option>
+      </datalist>
     {/if}
   </div>
 
   <!-- Mobile Bottom Quick-Format Accessory Bar (Tracks Soft Keyboard & Safe Area) -->
   {#if note && !isTrash}
     <div
-      class="md:hidden shrink-0 border-t px-2 py-1.5 flex items-center justify-around gap-1 text-xs"
+      class="min-[560px]:hidden shrink-0 border-t px-2 py-1.5 flex items-center justify-around gap-1 text-xs"
       style="background: var(--m-sidebar); border-color: var(--m-border); margin-bottom: var(--kb-offset);"
     >
       <button

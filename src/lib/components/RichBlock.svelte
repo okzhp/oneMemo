@@ -18,6 +18,7 @@
     onBackspaceAtStart?: () => void;
     onNavigate?: (dir: 'up' | 'down') => void;
     onTransform?: (kind: TextBlockKind, restHtml: string) => void;
+    onTransformCodeBlock?: (language: string) => void;
     onPasteImage?: (file: File) => void;
     onPasteMultiline?: (beforeHtml: string, afterHtml: string, lines: string[]) => void;
     onTab?: (shift: boolean) => void;
@@ -39,6 +40,7 @@
     onBackspaceAtStart,
     onNavigate,
     onTransform,
+    onTransformCodeBlock,
     onPasteImage,
     onPasteMultiline,
     onTab,
@@ -254,8 +256,18 @@
   }
 
   function checkMarkdownShortcut(): boolean {
-    if (!allowMarkdownShortcuts || !onTransform || !el) return false;
+    if (!allowMarkdownShortcuts || !el) return false;
     const text = (el.textContent ?? '').replace(/\u00a0/g, ' ');
+
+    if (onTransformCodeBlock) {
+      const codeFence = text.match(/^```([a-zA-Z0-9_+-]*)\s$/);
+      if (codeFence) {
+        onTransformCodeBlock(codeFence[1] ?? '');
+        return true;
+      }
+    }
+
+    if (!onTransform) return false;
 
     const patterns: Array<[RegExp, TextBlockKind]> = [
       [/^###\s(.*)$/, 'h3'],
@@ -278,6 +290,64 @@
     return false;
   }
 
+  /**
+   * 实时识别行内反引号包裹语法（`code`），在输入闭合反引号后立即转为 <code> 节点，
+   * 并在 <code> 后放置零宽字符文本节点，防止 WebKit 光标被吸附在 <code> 内部
+   */
+  function convertLiveInlineCode(): boolean {
+    if (!el) return false;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed || !el.contains(sel.anchorNode)) {
+      return false;
+    }
+    const anchorNode = sel.anchorNode;
+    if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
+      return false;
+    }
+    if (anchorNode.parentElement?.closest('code')) {
+      return false;
+    }
+
+    const textNode = anchorNode as Text;
+    const fullText = textNode.data;
+    const caretOffset = sel.anchorOffset;
+    const before = fullText.slice(0, caretOffset);
+
+    // 匹配光标前刚闭合的 `内容`（排除 ``` 代码块围栏，要求前导非反引号且内容非空）
+    const match = before.match(/(^|[^`])`([^`\n]+)`$/);
+    if (!match) return false;
+
+    const codeContent = match[2];
+    if (!codeContent || codeContent.trim() === '') return false;
+
+    const matchStart = before.length - codeContent.length - 2;
+    const prefixText = fullText.slice(0, matchStart);
+    const suffixText = fullText.slice(caretOffset);
+
+    const parent = textNode.parentNode;
+    if (!parent) return false;
+
+    const frag = document.createDocumentFragment();
+    if (prefixText) {
+      frag.appendChild(document.createTextNode(prefixText));
+    }
+    const codeEl = document.createElement('code');
+    codeEl.textContent = codeContent;
+    frag.appendChild(codeEl);
+
+    const afterNode = document.createTextNode(suffixText.length > 0 ? suffixText : '\u200B');
+    frag.appendChild(afterNode);
+
+    parent.replaceChild(frag, textNode);
+
+    const nextRange = document.createRange();
+    nextRange.setStart(afterNode, suffixText.length > 0 ? 0 : 1);
+    nextRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(nextRange);
+    return true;
+  }
+
   function handleInput(): void {
     if (composing) return;
     if (checkMarkdownShortcut()) {
@@ -285,6 +355,7 @@
       onSlashChange?.(null);
       return;
     }
+    convertLiveInlineCode();
     emitCurrent();
     syncSlashTrigger();
   }
@@ -301,15 +372,23 @@
     if (ancestorCode && el.contains(ancestorCode)) {
       const textNode = document.createTextNode(ancestorCode.textContent ?? '');
       ancestorCode.replaceWith(textNode);
+      const nextRange = document.createRange();
+      nextRange.selectNodeContents(textNode);
+      nextRange.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
     } else if (!range.collapsed) {
       const code = document.createElement('code');
       code.textContent = range.toString();
       range.deleteContents();
       range.insertNode(code);
-      range.setStartAfter(code);
-      range.collapse(true);
+      const afterNode = document.createTextNode('\u200B');
+      code.after(afterNode);
+      const nextRange = document.createRange();
+      nextRange.setStart(afterNode, 1);
+      nextRange.collapse(true);
       sel.removeAllRanges();
-      sel.addRange(range);
+      sel.addRange(nextRange);
     }
     emitCurrent();
   }
@@ -322,7 +401,17 @@
       return;
     }
 
-    const mod = e.metaKey || e.ctrlKey;
+    const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
+    // 选中文字后直接按反引号 `，快速包裹为行内等宽代码
+    if (!mod && !e.altKey && e.key === '`') {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && el && el.contains(sel.anchorNode)) {
+        e.preventDefault();
+        wrapSelectionInCode();
+        return;
+      }
+    }
+
     if (mod) {
       const key = e.key.toLowerCase();
       if (key === 'b') {

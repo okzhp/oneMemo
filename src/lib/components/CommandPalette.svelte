@@ -1,5 +1,6 @@
 <script lang="ts">
   import { extractNoteMeta } from '../editor/markdown';
+  import { MOD_LABEL } from '../platform';
   import type { Note } from '../types';
 
   interface Props {
@@ -46,7 +47,7 @@
   const filteredItems = $derived.by(() => {
     const term = query.trim().toLowerCase();
     const commands = [
-      { id: 'cmd-new', kind: 'cmd' as const, label: '新建备忘录', hint: 'Alt+N', run: onCreateNote },
+      { id: 'cmd-new', kind: 'cmd' as const, label: '新建备忘录', hint: `${MOD_LABEL}N`, run: onCreateNote },
       ...(hasActiveNote
         ? [
             {

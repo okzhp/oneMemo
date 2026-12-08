@@ -15,8 +15,8 @@
         "title": "oneMemo",
         "width": 1080,
         "height": 720,
-        "minWidth": 360,
-        "minHeight": 500,
+        "minWidth": 580,
+        "minHeight": 350,
         "resizable": true
       }
     ],

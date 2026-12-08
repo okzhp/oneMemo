@@ -128,6 +128,7 @@
 
 <div
   bind:this={popoverEl}
+  data-keep-draft="true"
   popover="manual"
   role={mode === 'list' ? 'listbox' : 'dialog'}
   tabindex="-1"
@@ -225,6 +226,8 @@
                   <span class="font-mono text-[11px]">1.</span>
                 {:else if item.id === 'quote'}
                   <span class="text-sm leading-none">“</span>
+                {:else if item.id === 'code'}
+                  <span class="font-mono text-[11px]">&lt;/&gt;</span>
                 {:else}
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="18" height="18" rx="2" />

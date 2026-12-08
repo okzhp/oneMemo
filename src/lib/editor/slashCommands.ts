@@ -7,6 +7,7 @@ export type SlashCommandId =
   | 'bullet'
   | 'numbered'
   | 'quote'
+  | 'code'
   | 'image';
 
 export interface TableDimensions {
@@ -95,6 +96,13 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     label: '引用',
     description: '强调摘录或批注引用块',
     keywords: ['quote', 'blockquote', 'yy', 'yinyong', '引用'],
+  },
+  {
+    id: 'code',
+    command: '/code',
+    label: '代码块',
+    description: '等宽字体代码片段，支持缩进与复制',
+    keywords: ['code', 'codeblock', 'pre', 'dm', 'daima', '代码', '代码块'],
   },
   {
     id: 'image',

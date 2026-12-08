@@ -59,7 +59,14 @@ export interface ImageBlock {
   size: 'sm' | 'md' | 'full';
 }
 
-export type EditorBlock = TextBlock | TableBlock | ImageBlock;
+export interface CodeBlock {
+  id: string;
+  type: 'code';
+  language: string;
+  code: string;
+}
+
+export type EditorBlock = TextBlock | TableBlock | ImageBlock | CodeBlock;
 
 export interface NoteMeta {
   title: string;
@@ -68,6 +75,7 @@ export interface NoteMeta {
   doneTodos: number;
   hasTable: boolean;
   hasImage: boolean;
+  hasCode: boolean;
   urls: string[];
   charCount: number;
 }

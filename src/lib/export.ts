@@ -32,14 +32,39 @@ export function downloadNoteAsMarkdown(note: Note): void {
 /** 导出单条备忘录为纯文本 (.txt) */
 export function downloadNoteAsText(note: Note): void {
   const meta = extractNoteMeta(note.content);
-  const plain = note.content
-    .replace(/^#{1,3}\s+/gm, '')
-    .replace(/^- \[x\]\s?/gim, '[已完成] ')
-    .replace(/^- \[ \]\s?/gim, '[待办] ')
-    .replace(/<\/?u>/gi, '')
-    .replace(/(\*\*|~~|\*|`)/g, '');
+  const lines = note.content.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let inCode = false;
+  let fenceLen = 3;
+
+  for (const line of lines) {
+    if (inCode) {
+      const closeMatch = line.match(/^(`{3,})\s*$/);
+      if (closeMatch && closeMatch[1].length >= fenceLen) {
+        inCode = false;
+      } else {
+        out.push(line);
+      }
+      continue;
+    }
+    const openMatch = line.match(/^(`{3,})\s*([^\s`]*)\s*$/);
+    if (openMatch) {
+      inCode = true;
+      fenceLen = openMatch[1].length;
+      continue;
+    }
+    out.push(
+      line
+        .replace(/^#{1,3}\s+/, '')
+        .replace(/^- \[x\]\s?/i, '[已完成] ')
+        .replace(/^- \[ \]\s?/i, '[待办] ')
+        .replace(/<\/?u>/gi, '')
+        .replace(/(\*\*|~~|\*|`)/g, '')
+    );
+  }
+
   const filename = `${sanitizeFilename(meta.title)}.txt`;
-  triggerBlobDownload(filename, plain, 'text/plain;charset=utf-8');
+  triggerBlobDownload(filename, out.join('\n'), 'text/plain;charset=utf-8');
 }
 
 /** 导出全库 JSON 备份包 */

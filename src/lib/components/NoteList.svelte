@@ -1,5 +1,6 @@
 <script lang="ts">
   import { escapeHtml, extractNoteMeta } from '../editor/markdown';
+  import { MOD_LABEL } from '../platform';
   import type { Folder, NavView, Note } from '../types';
 
   interface Props {
@@ -17,7 +18,6 @@
     onPurge: (id: string) => void;
     onEmptyTrash: () => void;
     onToggleSidebar: () => void;
-    onOpenCommandPalette: () => void;
   }
 
   let {
@@ -35,29 +35,79 @@
     onPurge,
     onEmptyTrash,
     onToggleSidebar,
-    onOpenCommandPalette,
   }: Props = $props();
 
-  let searchInputEl = $state<HTMLInputElement | null>(null);
+  const PINNED_OPEN_KEY = 'onememo_pinned_open_v1';
+  const REGULAR_OPEN_KEY = 'onememo_regular_open_v1';
 
-  export function focusSearch(): void {
-    searchInputEl?.focus();
-    searchInputEl?.select();
+  function loadGroupOpen(key: string): boolean {
+    try {
+      const saved = localStorage.getItem(key);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
   }
 
-  const viewTitle = $derived.by(() => {
-    if (activeNav === 'all') return '全部备忘录';
-    if (activeNav === 'pinned') return '置顶';
-    if (activeNav === 'trash') return '最近删除';
-    return folders.find((f) => f.id === activeNav)?.name ?? '全部备忘录';
-  });
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchExpanded = $state(false);
+  let pinnedOpen = $state(loadGroupOpen(PINNED_OPEN_KEY));
+  let regularOpen = $state(loadGroupOpen(REGULAR_OPEN_KEY));
+
+  export function focusSearch(): void {
+    searchExpanded = true;
+    requestAnimationFrame(() => {
+      searchInputEl?.focus();
+      searchInputEl?.select();
+    });
+  }
+
+  function closeSearch(clear = false): void {
+    if (clear && searchQuery) {
+      onSearchChange('');
+    }
+    searchExpanded = false;
+  }
 
   const isTrash = $derived(activeNav === 'trash');
+  const isSearchOpen = $derived(searchExpanded || searchQuery.length > 0);
 
-  const pinnedNotes = $derived(isTrash || activeNav === 'pinned' ? [] : notes.filter((n) => n.is_pinned));
-  const regularNotes = $derived(
-    isTrash || activeNav === 'pinned' ? notes : notes.filter((n) => !n.is_pinned)
+  // 备忘录列表默认严格按时间倒序排序（废纸篓按删除时间倒序，常规按更新时间倒序）
+  const sortedNotes = $derived.by(() => {
+    return [...notes].sort((a, b) => {
+      if (isTrash) {
+        return (b.deleted_at ?? b.updated_at) - (a.deleted_at ?? a.updated_at);
+      }
+      return b.updated_at - a.updated_at;
+    });
+  });
+
+  const pinnedNotes = $derived(
+    isTrash || activeNav === 'pinned' ? [] : sortedNotes.filter((n) => n.is_pinned)
   );
+  const regularNotes = $derived(
+    isTrash || activeNav === 'pinned' ? sortedNotes : sortedNotes.filter((n) => !n.is_pinned)
+  );
+
+  function handlePinnedToggle(e: Event): void {
+    const details = e.currentTarget as HTMLDetailsElement;
+    pinnedOpen = details.open;
+    try {
+      localStorage.setItem(PINNED_OPEN_KEY, details.open ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function handleRegularToggle(e: Event): void {
+    const details = e.currentTarget as HTMLDetailsElement;
+    regularOpen = details.open;
+    try {
+      localStorage.setItem(REGULAR_OPEN_KEY, details.open ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function formatRelativeTime(ts: number): string {
     const diff = Date.now() - ts;
@@ -97,108 +147,122 @@
 </script>
 
 <section
-  class="w-full md:w-[296px] shrink-0 flex flex-col border-r h-full"
+  class="w-full pane-list shrink-0 flex flex-col border-r h-full"
   style="background: var(--m-list); border-color: var(--m-border);"
 >
-  <!-- Top Bar -->
-  <div class="min-h-12 px-3 flex items-center justify-between gap-2 shrink-0">
-    <div class="flex items-center gap-1.5 min-w-0">
-      <button
-        type="button"
-        class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
-        style="color: var(--m-muted);"
-        title="展开/收起文件夹栏"
-        aria-label="展开或收起文件夹栏"
-        onclick={onToggleSidebar}
-      >
-        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <rect x="3" y="3" width="18" height="18" rx="2" />
-          <line x1="9" y1="3" x2="9" y2="21" />
-        </svg>
-      </button>
-      <h1 class="text-sm font-semibold truncate">{viewTitle}</h1>
-    </div>
-
-    <div class="flex items-center gap-1.5">
-      <button
-        type="button"
-        class="hidden md:inline-flex px-2 py-1 rounded-md border text-xs cursor-pointer"
-        style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
-        title="命令面板 (⌘K)"
-        onclick={onOpenCommandPalette}
-      >
-        ⌘K
-      </button>
-
-      {#if isTrash && notes.length > 0}
-        <button
-          type="button"
-          class="touch-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
-          style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
-          onclick={onEmptyTrash}
-        >
-          清空
-        </button>
-      {:else if !isTrash}
-        <button
-          type="button"
-          class="touch-btn rounded-lg cursor-pointer transition-opacity hover:opacity-90 flex items-center justify-center"
-          style="background: var(--m-accent); color: #ffffff;"
-          title="新建备忘录 (Alt+N / ⌘N)"
-          aria-label="新建备忘录"
-          onclick={onCreateNote}
-        >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-        </button>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Search Input -->
-  <div class="px-3 pb-2.5 shrink-0">
-    <div class="relative flex items-center">
-      <svg
-        aria-hidden="true"
-        class="absolute left-2.5 pointer-events-none"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        style="color: var(--m-muted);"
-      >
-        <circle cx="11" cy="11" r="8" />
-        <line x1="21" y1="21" x2="16.65" y2="16.65" />
-      </svg>
-      <input
-        bind:this={searchInputEl}
-        value={searchQuery}
-        type="search"
-        aria-label="搜索备忘录"
-        placeholder="搜索标题、正文、表格或待办..."
-        class="w-full pl-8 pr-8 py-2 md:py-1.5 rounded-lg text-xs border outline-none transition-colors"
-        style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
-        oninput={(e) => onSearchChange((e.currentTarget as HTMLInputElement).value)}
-      />
-      {#if searchQuery}
-        <button
-          type="button"
-          class="absolute right-2 p-1 rounded cursor-pointer"
+  <!-- Top Bar (Apple Notes Minimalist Header: Collapse Toggles + Expandable Search + New Note) -->
+  <div class="min-h-12 px-2.5 flex items-center justify-between gap-1.5 shrink-0">
+    {#if isSearchOpen}
+      <div class="relative flex-1 flex items-center min-w-0">
+        <svg
+          aria-hidden="true"
+          class="absolute left-2.5 pointer-events-none"
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
           style="color: var(--m-muted);"
-          aria-label="清除搜索"
-          onclick={() => onSearchChange('')}
+        >
+          <circle cx="11" cy="11" r="8" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+        <input
+          bind:this={searchInputEl}
+          value={searchQuery}
+          type="search"
+          aria-label="搜索备忘录"
+          placeholder="搜索备忘录..."
+          class="w-full pl-8 pr-7 py-1.5 rounded-lg text-xs border outline-none transition-colors"
+          style="background: var(--m-card); border-color: var(--m-accent); color: var(--m-fg);"
+          oninput={(e) => onSearchChange((e.currentTarget as HTMLInputElement).value)}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              closeSearch(true);
+            }
+          }}
+          onblur={() => {
+            if (!searchQuery.trim()) {
+              searchExpanded = false;
+            }
+          }}
+        />
+        <button
+          type="button"
+          class="absolute right-1.5 p-1 rounded cursor-pointer hover:opacity-80"
+          style="color: var(--m-muted);"
+          title="关闭搜索"
+          aria-label="关闭搜索"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => closeSearch(true)}
         >
           <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="18" y1="6" x2="6" y2="18" />
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
         </button>
-      {/if}
-    </div>
+      </div>
+    {:else}
+      <div class="flex items-center gap-1 min-w-0">
+        <button
+          type="button"
+          class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
+          style="color: var(--m-muted);"
+          title="展开/收起文件夹栏"
+          aria-label="展开或收起文件夹栏"
+          onclick={onToggleSidebar}
+        >
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          class="touch-btn flex items-center justify-center rounded-lg transition-colors cursor-pointer"
+          style="color: var(--m-muted);"
+          title="搜索备忘录 ({MOD_LABEL}F)"
+          aria-label="搜索备忘录"
+          onclick={focusSearch}
+        >
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+        </button>
+
+        {#if isTrash && notes.length > 0}
+          <button
+            type="button"
+            class="touch-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+            style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
+            onclick={onEmptyTrash}
+          >
+            清空
+          </button>
+        {:else if !isTrash}
+          <button
+            type="button"
+            data-keep-draft="true"
+            class="touch-btn rounded-lg cursor-pointer transition-opacity hover:opacity-90 flex items-center justify-center"
+            style="background: var(--m-accent); color: #ffffff;"
+            title="新建备忘录 ({MOD_LABEL}N)"
+            aria-label="新建备忘录"
+            onclick={onCreateNote}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   {#if isTrash}
@@ -206,7 +270,7 @@
       已删除的备忘录将在 30 天后自动永久清理。左滑卡片可快速恢复或彻底删除。
     </div>
   {:else}
-    <div class="md:hidden px-3.5 pb-1 text-xs opacity-65" style="color: var(--m-muted);">
+    <div class="min-[560px]:hidden px-3.5 pb-1 text-xs opacity-65" style="color: var(--m-muted);">
       左滑卡片可快捷置顶或删除
     </div>
   {/if}
@@ -231,34 +295,15 @@
             style="background: {selected ? 'var(--m-active)' : 'var(--m-list)'};"
             onclick={() => onSelectNote(note.id)}
           >
-            <div class="flex items-center justify-between gap-2 mb-0.5">
-              <div class="flex items-center gap-1.5 min-w-0">
-                {#if note.is_pinned && !note.deleted_at}
-                  <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" class="shrink-0" style="color: var(--m-accent);">
-                    <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                  </svg>
-                {/if}
-                <span class="text-xs font-semibold truncate" style="color: var(--m-fg);">
-                  {@html highlightMatch(meta.title, searchQuery)}
-                </span>
-              </div>
-
-              <div class="flex items-center gap-1 shrink-0">
-                {#if meta.hasImage}
-                  <span class="px-1 py-0.5 rounded text-xs" style="background: var(--m-hover); color: var(--m-muted);" title="包含图片">图</span>
-                {/if}
-                {#if meta.hasTable}
-                  <span class="px-1 py-0.5 rounded text-xs" style="background: var(--m-hover); color: var(--m-muted);" title="包含表格">表</span>
-                {/if}
-                {#if meta.totalTodos > 0}
-                  <span
-                    class="px-1.5 py-0.5 rounded text-xs tabular-nums"
-                    style="background: {meta.doneTodos === meta.totalTodos ? 'color-mix(in srgb, var(--m-success) 15%, transparent)' : 'var(--m-hover)'}; color: {meta.doneTodos === meta.totalTodos ? 'var(--m-success)' : 'var(--m-muted)'};"
-                  >
-                    {meta.doneTodos}/{meta.totalTodos}
-                  </span>
-                {/if}
-              </div>
+            <div class="flex items-center gap-1.5 min-w-0 mb-0.5">
+              {#if note.is_pinned && !note.deleted_at}
+                <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" class="shrink-0" style="color: var(--m-accent);">
+                  <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                </svg>
+              {/if}
+              <span class="text-xs font-semibold truncate" style="color: var(--m-fg);">
+                {@html highlightMatch(meta.title, searchQuery)}
+              </span>
             </div>
 
             <div class="text-xs truncate mb-1.5" style="color: var(--m-muted);">
@@ -275,7 +320,7 @@
               </div>
 
               {#if !note.deleted_at}
-                <div class="hidden md:flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 items-center gap-0.5 transition-opacity">
+                <div class="hidden min-[560px]:flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 items-center gap-0.5 transition-opacity">
                   <button
                     type="button"
                     class="p-1 rounded cursor-pointer"
@@ -381,18 +426,59 @@
       {/snippet}
 
       {#if pinnedNotes.length > 0}
-        <div class="px-2.5 pt-1 pb-0.5 text-xs font-medium" style="color: var(--m-muted);">置顶</div>
-        {#each pinnedNotes as note (note.id)}
+        <details class="pinned-group" open={pinnedOpen} ontoggle={handlePinnedToggle}>
+          <summary class="px-2 py-1 rounded-lg text-xs font-medium transition-colors" style="color: var(--m-muted);">
+            <svg
+              aria-hidden="true"
+              class="pinned-chevron shrink-0"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+            <span>置顶</span>
+            <span class="tabular-nums opacity-70">{pinnedNotes.length}</span>
+          </summary>
+          <div class="mt-1 space-y-1">
+            {#each pinnedNotes as note (note.id)}
+              {@render noteCard(note)}
+            {/each}
+          </div>
+        </details>
+        {#if regularNotes.length > 0}
+          <details class="pinned-group pt-2" open={regularOpen} ontoggle={handleRegularToggle}>
+            <summary class="px-2 py-1 rounded-lg text-xs font-medium transition-colors" style="color: var(--m-muted);">
+              <svg
+                aria-hidden="true"
+                class="pinned-chevron shrink-0"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+              >
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+              <span>备忘录</span>
+              <span class="tabular-nums opacity-70">{regularNotes.length}</span>
+            </summary>
+            <div class="mt-1 space-y-1">
+              {#each regularNotes as note (note.id)}
+                {@render noteCard(note)}
+              {/each}
+            </div>
+          </details>
+        {/if}
+      {:else}
+        {#each regularNotes as note (note.id)}
           {@render noteCard(note)}
         {/each}
-        {#if regularNotes.length > 0}
-          <div class="px-2.5 pt-3 pb-0.5 text-xs font-medium" style="color: var(--m-muted);">备忘录</div>
-        {/if}
       {/if}
-
-      {#each regularNotes as note (note.id)}
-        {@render noteCard(note)}
-      {/each}
     {/if}
   </div>
 </section>
