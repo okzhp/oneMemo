@@ -195,8 +195,8 @@ impl Database {
 | 操作 | 快捷键 | 说明 |
 | --- | --- | --- |
 | 新建备忘录 | ⌘/Ctrl + N 或 Alt + N | 立即新建并聚焦标题（空内容点击别处自动移除） |
-| 命令与快速搜索 | ⌘/Ctrl + K | 快速跳转备忘录、导出或切换外观主题 |
-| 搜索备忘录 | ⌘/Ctrl + F | 聚焦列表顶部搜索框实时检索 |
+| 全局搜索备忘录 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |
+| 当前备忘录内查找 | ⌘/Ctrl + F | 在当前备忘录中高亮查找并上下切换匹配项 |
 | 置顶切换 | ⌘/Ctrl + P | 将重要备忘录固定在列表顶部 |
 | 全选整篇备忘录 | ⌘/Ctrl + A | 跨段落全选全文，支持复制、剪切、删除与粘贴替换 |
 | 撤销 / 重做 | ⌘/Ctrl + Z / ⌘⇧Z（Ctrl + Y） | 文档级 60 步撤销与重做 |
@@ -582,16 +582,14 @@ impl Database {
     }
 
     pub fn toggle_pin_note(&self, id: &str) -> Result<Note, String> {
-        let ts = now_ms();
         let affected = self
             .conn
             .execute(
                 "UPDATE notes
                  SET is_pinned = CASE WHEN is_pinned = 1 THEN 0 ELSE 1 END,
-                     version = version + 1,
-                     updated_at = ?1
-                 WHERE id = ?2 AND deleted_at IS NULL",
-                params![ts, id],
+                     version = version + 1
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
             )
             .map_err(|e| format!("failed to toggle pin: {e}"))?;
 
@@ -949,6 +947,7 @@ mod tests {
         let pinned = db.toggle_pin_note(&created.id).expect("pin note");
         assert!(pinned.is_pinned);
         assert_eq!(pinned.version, 3);
+        assert_eq!(pinned.updated_at, updated.updated_at);
 
         let search_res = db
             .list_notes(&NoteQuery {

@@ -180,7 +180,7 @@
               type="button"
               role="option"
               aria-selected={active}
-              class="w-full px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left transition-colors cursor-pointer"
+              class="w-full px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left transition-colors"
               style="background: {active ? 'var(--m-active)' : 'transparent'}; color: var(--m-fg);"
               onpointermove={() => {
                 if (activeIndex !== idx) onHoverIndex(idx);

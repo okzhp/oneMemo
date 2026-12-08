@@ -12,8 +12,10 @@
     folderCounts: Record<string, number>;
     theme: ThemePreference;
     isNative: boolean;
-    inlineMode: boolean;
+    canInline: boolean;
+    inlineOpen: boolean;
     drawerOpen: boolean;
+    resizing?: boolean;
     onSelectNav: (nav: NavView) => void;
     onCreateFolder: (name: string) => void;
     onRenameFolder: (id: string, name: string) => void;
@@ -33,8 +35,10 @@
     folderCounts,
     theme,
     isNative,
-    inlineMode,
+    canInline,
+    inlineOpen,
     drawerOpen,
+    resizing = false,
     onSelectNav,
     onCreateFolder,
     onRenameFolder,
@@ -66,7 +70,8 @@
   let deleteDialogEl = $state<HTMLDialogElement | null>(null);
   let deletePressedOutside = false;
 
-  // Folder row more-actions (•••) popover state
+  // Folder row hover & more-actions (•••) popover state (scalar hoveredFolderId prevents WKWebView stale multi-hover)
+  let hoveredFolderId = $state<string | null>(null);
   let menuFolder = $state<Folder | null>(null);
   let menuAnchorEl = $state<HTMLButtonElement | null>(null);
   let menuPopoverEl = $state<HTMLDivElement | null>(null);
@@ -76,30 +81,34 @@
   const supportsPopover =
     typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype;
 
-  function openFolderMenu(folder: Folder, btn: HTMLButtonElement): void {
-    if (menuFolder?.id === folder.id) {
-      closeFolderMenu();
-      return;
-    }
-    const rect = btn.getBoundingClientRect();
+  function showFolderMenuAt(
+    folder: Folder,
+    x: number,
+    y: number,
+    anchor: HTMLButtonElement | null = null,
+    flipAboveTop?: number
+  ): void {
     const menuWidth = 128;
     const menuHeight = 84;
     const margin = 8;
 
-    // 默认以三个点按钮为起点向右侧展开，不遮挡左侧文件夹名称
-    let left = rect.left;
+    let left = x;
     if (left + menuWidth > window.innerWidth - margin) {
       left = Math.max(margin, window.innerWidth - menuWidth - margin);
     }
+    left = Math.max(margin, left);
 
-    let top = rect.bottom + 4;
+    let top = y;
     if (top + menuHeight > window.innerHeight - margin) {
-      top = Math.max(margin, rect.top - menuHeight - 4);
+      top =
+        flipAboveTop !== undefined
+          ? Math.max(margin, flipAboveTop - menuHeight - 4)
+          : Math.max(margin, window.innerHeight - menuHeight - margin);
     }
 
     menuLeft = Math.round(left);
     menuTop = Math.round(top);
-    menuAnchorEl = btn;
+    menuAnchorEl = anchor;
     menuFolder = folder;
 
     if (menuPopoverEl && supportsPopover) {
@@ -111,6 +120,22 @@
         // Ignore if already open
       }
     }
+  }
+
+  function openFolderMenu(folder: Folder, btn: HTMLButtonElement): void {
+    if (menuFolder?.id === folder.id && menuAnchorEl === btn) {
+      closeFolderMenu();
+      return;
+    }
+    const rect = btn.getBoundingClientRect();
+    showFolderMenuAt(folder, rect.left, rect.bottom + 4, btn, rect.top);
+  }
+
+  function openFolderContextMenu(folder: Folder, e: MouseEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    window.getSelection()?.removeAllRanges();
+    showFolderMenuAt(folder, e.clientX, e.clientY, null);
   }
 
   function closeFolderMenu(): void {
@@ -142,9 +167,7 @@
     const onWinKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        const anchor = menuAnchorEl;
         closeFolderMenu();
-        anchor?.focus();
       }
     };
     document.addEventListener('pointerdown', onDocPointerDown);
@@ -297,22 +320,31 @@
   }}
 />
 
-{#if !inlineMode && drawerOpen}
+{#if !canInline}
   <button
     type="button"
     aria-label="关闭侧栏"
-    class="fixed inset-0 z-30 cursor-default"
+    tabindex={drawerOpen ? 0 : -1}
+    class="sidebar-backdrop fixed inset-0 z-30 cursor-default"
+    class:open={drawerOpen}
     style="background: rgba(0, 0, 0, 0.36);"
     onclick={onCloseMobile}
   ></button>
 {/if}
 
-<aside
-  class="{inlineMode
-    ? 'relative pane-sidebar-inline translate-x-0'
-    : 'fixed inset-y-0 left-0 w-[224px] shadow-2xl ' + (drawerOpen ? 'translate-x-0' : '-translate-x-full')} z-40 h-full shrink-0 flex flex-col border-r transition-transform duration-200"
-  style="background: var(--m-sidebar); border-color: var(--m-border);"
+<div
+  class="{canInline
+    ? 'relative h-full shrink-0 sidebar-shell-inline'
+    : 'fixed inset-y-0 left-0 z-40 h-full w-[224px] sidebar-drawer'}"
+  class:sidebar-collapsed={canInline && !inlineOpen}
+  class:sidebar-resizing={canInline && resizing}
+  class:open={!canInline && drawerOpen}
+  inert={canInline ? !inlineOpen : !drawerOpen}
 >
+  <aside
+    class="{canInline ? 'pane-sidebar-inline' : 'w-[224px] shadow-2xl'} h-full flex flex-col border-r"
+    style="background: var(--m-sidebar); border-color: var(--m-border);"
+  >
   <!-- Brand & Local Status -->
   <div class="h-12 px-3.5 flex items-center justify-between shrink-0">
     <div class="flex items-center gap-2 min-w-0">
@@ -330,10 +362,10 @@
       <span class="text-sm font-semibold tracking-tight truncate">oneMemo</span>
     </div>
 
-    {#if !inlineMode}
+    {#if !canInline}
       <button
         type="button"
-        class="p-1 rounded-md cursor-pointer"
+        class="p-1 rounded-md"
         style="color: var(--m-muted);"
         aria-label="关闭侧栏"
         onclick={onCloseMobile}
@@ -350,7 +382,7 @@
   <nav class="px-2.5 space-y-0.5" aria-label="智能分类">
     <button
       type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors cursor-pointer"
+      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
       style="background: {activeNav === 'all' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'all' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'all' ? '500' : '400'};"
       onclick={() => onSelectNav('all')}
     >
@@ -365,7 +397,7 @@
 
     <button
       type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors cursor-pointer"
+      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
       style="background: {activeNav === 'pinned' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'pinned' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'pinned' ? '500' : '400'};"
       onclick={() => onSelectNav('pinned')}
     >
@@ -381,7 +413,7 @@
 
     <button
       type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors cursor-pointer"
+      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
       style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'trash' ? '500' : '400'};"
       onclick={() => onSelectNav('trash')}
     >
@@ -403,7 +435,7 @@
     <span class="text-xs font-medium" style="color: var(--m-muted);">文件夹</span>
     <button
       type="button"
-      class="p-1 rounded-md transition-colors cursor-pointer hover:opacity-80"
+      class="p-1 rounded-md transition-colors hover:opacity-80"
       style="color: var(--m-muted);"
       title="新建文件夹"
       aria-label="新建文件夹"
@@ -451,9 +483,14 @@
   {/if}
 
   <!-- Folders List -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="mt-1.5 px-2.5 space-y-0.5 flex-1 overflow-y-auto thin-scroll"
+    onpointerleave={() => {
+      hoveredFolderId = null;
+    }}
     onscroll={() => {
+      hoveredFolderId = null;
       if (menuFolder) closeFolderMenu();
     }}
   >
@@ -491,13 +528,24 @@
           {/if}
         </div>
       {:else}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="group rounded-lg flex items-center justify-between text-xs transition-colors"
-          style="background: {activeNav === folder.id ? 'var(--m-active)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+          class="rounded-lg flex items-center justify-between text-xs transition-colors select-none"
+          style="background: {activeNav === folder.id ? 'var(--m-active)' : hoveredFolderId === folder.id || menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+          onmousedown={(e) => {
+            if (e.button === 2) e.preventDefault();
+          }}
+          onpointerenter={(e) => {
+            if (e.pointerType === 'mouse') hoveredFolderId = folder.id;
+          }}
+          onpointerleave={() => {
+            if (hoveredFolderId === folder.id) hoveredFolderId = null;
+          }}
+          oncontextmenu={(e) => openFolderContextMenu(folder, e)}
         >
           <button
             type="button"
-            class="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left cursor-pointer"
+            class="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left"
             style="font-weight: {activeNav === folder.id ? '500' : '400'};"
             onclick={() => onSelectNav(folder.id)}
             ondblclick={() => startRenameFolder(folder)}
@@ -511,13 +559,14 @@
           <div class="flex items-center pr-2 gap-0.5">
             <button
               type="button"
-              class="{menuFolder?.id === folder.id
-                ? 'opacity-100'
-                : 'opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100'} p-1 rounded transition-opacity cursor-pointer"
+              class="{hoveredFolderId === folder.id || menuFolder?.id === folder.id
+                ? 'opacity-100 pointer-events-auto'
+                : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} p-1 rounded"
               style="background: {menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: var(--m-muted);"
               title="更多操作"
               aria-label="文件夹 {folder.name} 更多操作"
               aria-expanded={menuFolder?.id === folder.id}
+              onmousedown={(e) => e.preventDefault()}
               onclick={(e) => {
                 e.stopPropagation();
                 openFolderMenu(folder, e.currentTarget as HTMLButtonElement);
@@ -540,7 +589,7 @@
   <div class="px-2.5 py-2 border-t flex items-center gap-1.5 text-xs shrink-0" style="border-color: var(--m-border);">
     <button
       type="button"
-      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity cursor-pointer text-center hover:opacity-85"
+      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity text-center hover:opacity-85"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
       title="导出全部文件夹、备忘录与图片为 JSON 备份"
       onclick={onExportBackup}
@@ -549,7 +598,7 @@
     </button>
     <button
       type="button"
-      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity cursor-pointer text-center hover:opacity-85"
+      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity text-center hover:opacity-85"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
       title="从 JSON 备份文件合并导入本地数据"
       onclick={() => backupFileInput?.click()}
@@ -566,7 +615,7 @@
     </span>
     <button
       type="button"
-      class="px-2 py-1 rounded-md border text-xs transition-colors cursor-pointer shrink-0"
+      class="px-2 py-1 rounded-md border text-xs transition-colors shrink-0"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
       title="切换外观主题：跟随系统 / 浅色 / 深色"
       onclick={onCycleTheme}
@@ -574,7 +623,8 @@
       {themeLabel}
     </button>
   </div>
-</aside>
+  </aside>
+</div>
 
 <!-- Folder Row More Actions Popover (Rename / Delete) -->
 <div
@@ -593,7 +643,7 @@
     <div class="w-32 p-1 space-y-0.5 text-xs">
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
         style="color: var(--m-fg);"
         onclick={() => {
           const target = menuFolder;
@@ -609,7 +659,7 @@
       </button>
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left cursor-pointer transition-colors hover:opacity-85"
+        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
         style="color: var(--m-danger);"
         onclick={() => {
           const target = menuFolder;
@@ -669,7 +719,7 @@
           type="submit"
           value="cancel"
           autofocus
-          class="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+          class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85"
           style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
         >
           取消
@@ -677,7 +727,7 @@
         <button
           type="submit"
           value="confirm"
-          class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+          class="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90"
           style="background: var(--m-danger); color: #ffffff;"
         >
           确认删除

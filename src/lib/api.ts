@@ -57,8 +57,8 @@ function seedFallbackStore(): FallbackStore {
           '| 操作 | 快捷键 | 说明 |',
           '| --- | --- | --- |',
           '| 新建备忘录 | ⌘/Ctrl + N 或 Alt + N | 立即新建并聚焦标题（空内容点击别处自动移除） |',
-          '| 命令与快速搜索 | ⌘/Ctrl + K | 快速跳转备忘录、导出或切换外观主题 |',
-          '| 搜索备忘录 | ⌘/Ctrl + F | 聚焦列表顶部搜索框实时检索 |',
+          '| 全局搜索备忘录 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |',
+          '| 当前备忘录内查找 | ⌘/Ctrl + F | 在当前备忘录中高亮查找并上下切换匹配项 |',
           '| 置顶切换 | ⌘/Ctrl + P | 将重要备忘录固定在列表顶部 |',
           '| 全选整篇备忘录 | ⌘/Ctrl + A | 跨段落全选全文，支持复制、剪切、删除与粘贴替换 |',
           '| 撤销 / 重做 | ⌘/Ctrl + Z / ⌘⇧Z（Ctrl + Y） | 文档级 60 步撤销与重做 |',
@@ -288,7 +288,6 @@ export const memoApi = {
     if (!note) throw new Error('未找到指定备忘录');
     note.is_pinned = !note.is_pinned;
     note.version += 1;
-    note.updated_at = Date.now();
     saveFallback(store);
     return { ...note };
   },

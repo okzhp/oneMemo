@@ -36,7 +36,7 @@
       {#if showBack && onBack}
         <button
           type="button"
-          class="p-0.5 rounded-md cursor-pointer transition-colors hover:opacity-80"
+          class="p-0.5 rounded-md transition-colors hover:opacity-80"
           style="color: var(--m-muted);"
           title="返回格式列表 (Esc)"
           aria-label="返回格式列表"
@@ -71,7 +71,7 @@
         {@const isHeader = r === 1}
         <button
           type="button"
-          class="h-5 rounded-[5px] border transition-colors cursor-pointer"
+          class="h-5 rounded-[5px] border transition-colors"
           style="
             background: {active
               ? isHeader
@@ -96,7 +96,7 @@
         {@const isMatch = rows === preset.rows && cols === preset.cols}
         <button
           type="button"
-          class="px-1.5 py-0.5 rounded text-[11px] tabular-nums cursor-pointer transition-colors"
+          class="px-1.5 py-0.5 rounded text-[11px] tabular-nums transition-colors"
           style="background: {isMatch ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {isMatch ? 'var(--m-accent)' : 'var(--m-muted)'};"
           onmousedown={(e) => e.preventDefault()}
           onpointerenter={() => onHoverChange?.(preset.rows, preset.cols)}
@@ -112,7 +112,7 @@
     <span class="text-[11px]" style="color: var(--m-muted);">方向键微调 · ↵ 确认</span>
     <button
       type="button"
-      class="px-2 py-0.5 rounded-md text-xs font-medium cursor-pointer transition-opacity hover:opacity-90 shrink-0"
+      class="px-2 py-0.5 rounded-md text-xs font-medium transition-opacity hover:opacity-90 shrink-0"
       style="background: var(--m-accent); color: #ffffff;"
       onmousedown={(e) => e.preventDefault()}
       onclick={() => onSelect(rows, cols)}

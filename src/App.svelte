@@ -6,7 +6,7 @@
   import NoteList from './lib/components/NoteList.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import { extractNoteMeta, isNoteContentEmpty } from './lib/editor/markdown';
-  import { downloadBackupBundle, downloadNoteAsMarkdown, parseBackupFile } from './lib/export';
+  import { downloadBackupBundle, parseBackupFile } from './lib/export';
   import { applyThemePreference, getSavedTheme, listenThemeStorageSync } from './lib/theme';
   import type { Folder, NavView, Note, ThemePreference } from './lib/types';
 
@@ -100,7 +100,11 @@
   let editorWrapEl = $state<HTMLDivElement | null>(null);
   let noteListRef = $state<{ focusSearch: () => void } | undefined>(undefined);
   let noteEditorRef = $state<
-    { adoptNoteId: (oldId: string, newId: string) => void; focusTitle: () => void } | undefined
+    {
+      adoptNoteId: (oldId: string, newId: string) => void;
+      focusTitle: () => void;
+      openFind: () => void;
+    } | undefined
   >(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
 
@@ -691,12 +695,6 @@
     }
   }
 
-  function handleExportActiveMarkdown(): void {
-    if (!activeNote) return;
-    downloadNoteAsMarkdown(activeNote);
-    showToast('已导出当前备忘录为 Markdown');
-  }
-
   function cycleTheme(): void {
     const order: ThemePreference[] = ['system', 'light', 'dark'];
     const next = order[(order.indexOf(theme) + 1) % order.length];
@@ -762,7 +760,12 @@
         void handleCreateNote();
       } else if (mod && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        noteListRef?.focusSearch();
+        if (activeNote) {
+          mobileStage = 'editor';
+          noteEditorRef?.openFind();
+        } else {
+          noteListRef?.focusSearch();
+        }
       } else if (mod && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         if (activeNote && !activeNote.deleted_at) {
@@ -814,28 +817,28 @@
     color: var(--m-fg);
   "
 >
-  {#if sidebarInlineVisible || mobileSidebarOpen}
-    <Sidebar
-      {folders}
-      {activeNav}
-      {allCount}
-      {pinnedCount}
-      {trashCount}
-      {folderCounts}
-      {theme}
-      {isNative}
-      inlineMode={sidebarInlineVisible}
-      drawerOpen={mobileSidebarOpen}
-      onSelectNav={handleSelectNav}
-      onCreateFolder={(name) => void handleCreateFolder(name)}
-      onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
-      onDeleteFolder={(id) => void handleDeleteFolder(id)}
-      onExportBackup={() => void handleExportBackup()}
-      onImportBackupFile={(file) => void handleImportBackupFile(file)}
-      onCycleTheme={cycleTheme}
-      onCloseMobile={() => (mobileSidebarOpen = false)}
-    />
-  {/if}
+  <Sidebar
+    {folders}
+    {activeNav}
+    {allCount}
+    {pinnedCount}
+    {trashCount}
+    {folderCounts}
+    {theme}
+    {isNative}
+    canInline={canShowInlineSidebar}
+    inlineOpen={sidebarDesktopOpen}
+    drawerOpen={mobileSidebarOpen}
+    resizing={resizingPane === 'sidebar'}
+    onSelectNav={handleSelectNav}
+    onCreateFolder={(name) => void handleCreateFolder(name)}
+    onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
+    onDeleteFolder={(id) => void handleDeleteFolder(id)}
+    onExportBackup={() => void handleExportBackup()}
+    onImportBackupFile={(file) => void handleImportBackupFile(file)}
+    onCycleTheme={cycleTheme}
+    onCloseMobile={() => (mobileSidebarOpen = false)}
+  />
 
   {#if sidebarInlineVisible}
     <!-- Resizer: Sidebar <-> NoteList (Desktop) -->
@@ -959,7 +962,7 @@
       {#if toastActionLabel && toastActionFn}
         <button
           type="button"
-          class="font-medium shrink-0 cursor-pointer"
+          class="font-medium shrink-0"
           style="color: var(--m-accent);"
           onclick={() => {
             toastActionFn?.();
@@ -1024,7 +1027,7 @@
             type="submit"
             value="cancel"
             autofocus
-            class="px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+            class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           >
             取消
@@ -1032,7 +1035,7 @@
           <button
             type="submit"
             value="confirm"
-            class="px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition-opacity hover:opacity-90"
+            class="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90"
             style="background: var(--m-danger); color: #ffffff;"
           >
             {pendingDelete.kind === 'soft' ? '确认删除' : pendingDelete.kind === 'purge' ? '彻底删除' : '确认清空'}
@@ -1045,7 +1048,7 @@
   <CommandPalette
     bind:this={cmdPaletteRef}
     notes={allNotes}
-    hasActiveNote={Boolean(activeNote)}
+    {folders}
     onSelectNote={(id) => {
       if (draftNote && draftNote.id !== id) {
         if (isNoteContentEmpty(draftNote.content)) {
@@ -1061,9 +1064,5 @@
       mobileStage = 'editor';
       void refreshVisible(true);
     }}
-    onCreateNote={() => void handleCreateNote()}
-    onExportActiveMarkdown={handleExportActiveMarkdown}
-    onExportBackup={() => void handleExportBackup()}
-    onCycleTheme={cycleTheme}
   />
 </div>
