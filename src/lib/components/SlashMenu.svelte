@@ -48,7 +48,7 @@
 
   function computeFallbackPosition(): void {
     if (typeof window === 'undefined') return;
-    const panelWidth = mode === 'table-size' ? 236 : 276;
+    const panelWidth = mode === 'table-size' ? 252 : 292;
     const panelHeight = mode === 'table-size' ? 250 : Math.min(320, Math.max(88, items.length * 46 + 44));
     const margin = 10;
 
@@ -154,10 +154,10 @@
       onBack={onBackToList}
     />
   {:else}
-    <div class="w-[272px]">
+    <div class="w-[288px]">
       <!-- Compact Header -->
       <div
-        class="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-[11px]"
+        class="px-3 py-1.5 border-b flex items-center justify-between gap-2 text-xs"
         style="border-color: var(--m-border); color: var(--m-muted);"
       >
         <span class="truncate font-mono">
@@ -167,9 +167,9 @@
       </div>
 
       <!-- Command List -->
-      <div class="max-h-[272px] overflow-y-auto thin-scroll p-1.5 space-y-0.5">
+      <div class="max-h-[296px] overflow-y-auto thin-scroll p-1.5 space-y-0.5">
         {#if items.length === 0}
-          <div class="py-5 px-3 text-center text-xs" style="color: var(--m-muted);">
+          <div class="py-5 px-3 text-center text-sm" style="color: var(--m-muted);">
             没有匹配「/{query}」的格式
           </div>
         {:else}
@@ -180,7 +180,7 @@
               type="button"
               role="option"
               aria-selected={active}
-              class="w-full px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 text-left transition-colors"
+              class="w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left transition-colors"
               style="background: {active ? 'var(--m-active)' : 'transparent'}; color: var(--m-fg);"
               onpointermove={() => {
                 if (activeIndex !== idx) onHoverIndex(idx);
@@ -190,12 +190,12 @@
             >
               <!-- Leading Icon Slot -->
               <span
-                class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-xs font-semibold"
+                class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 text-[13px] font-semibold"
                 style="background: {active ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {active ? 'var(--m-accent)' : 'var(--m-muted)'};"
                 aria-hidden="true"
               >
                 {#if item.id === 'table'}
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="4" width="18" height="16" rx="2" />
                     <line x1="3" y1="10" x2="21" y2="10" />
                     <line x1="3" y1="15" x2="21" y2="15" />
@@ -203,7 +203,7 @@
                     <line x1="15" y1="4" x2="15" y2="20" />
                   </svg>
                 {:else if item.id === 'todo'}
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <circle cx="12" cy="12" r="9" />
                     <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
                   </svg>
@@ -214,7 +214,7 @@
                 {:else if item.id === 'h3'}
                   H3
                 {:else if item.id === 'bullet'}
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
                     <circle cx="5" cy="7" r="1.5" fill="currentColor" />
                     <circle cx="5" cy="12" r="1.5" fill="currentColor" />
                     <circle cx="5" cy="17" r="1.5" fill="currentColor" />
@@ -223,13 +223,13 @@
                     <line x1="10" y1="17" x2="20" y2="17" />
                   </svg>
                 {:else if item.id === 'numbered'}
-                  <span class="font-mono text-[11px]">1.</span>
+                  <span class="font-mono text-xs">1.</span>
                 {:else if item.id === 'quote'}
-                  <span class="text-sm leading-none">“</span>
+                  <span class="text-base leading-none">“</span>
                 {:else if item.id === 'code'}
-                  <span class="font-mono text-[11px]">&lt;/&gt;</span>
+                  <span class="font-mono text-xs">&lt;/&gt;</span>
                 {:else}
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="18" height="18" rx="2" />
                     <circle cx="8.5" cy="8.5" r="1.5" />
                     <polyline points="21 15 16 10 5 21" />
@@ -240,17 +240,17 @@
               <!-- Label & Description -->
               <span class="flex-1 min-w-0">
                 <span class="flex items-center gap-1.5">
-                  <span class="text-xs font-medium truncate">{item.label}</span>
+                  <span class="text-sm font-medium truncate">{item.label}</span>
                   {#if item.id === 'table' && parsedTableDims}
                     <span
-                      class="px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums"
+                      class="px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums"
                       style="background: var(--m-accent-soft); color: var(--m-accent);"
                     >
                       {parsedTableDims.rows}×{parsedTableDims.cols}
                     </span>
                   {/if}
                 </span>
-                <span class="block text-[11px] truncate" style="color: var(--m-muted);">
+                <span class="block text-xs truncate" style="color: var(--m-muted);">
                   {item.id === 'table' && parsedTableDims
                     ? `直接插入 ${parsedTableDims.rows} 行 × ${parsedTableDims.cols} 列表格`
                     : item.description}
@@ -258,7 +258,7 @@
               </span>
 
               <!-- Trailing Command Hint -->
-              <span class="flex items-center gap-1 shrink-0 text-[11px] font-mono" style="color: var(--m-muted);" aria-hidden="true">
+              <span class="flex items-center gap-1 shrink-0 text-xs font-mono" style="color: var(--m-muted);" aria-hidden="true">
                 <span>{item.command}</span>
                 {#if item.hasSubPicker && !parsedTableDims}
                   <span class="opacity-70">›</span>

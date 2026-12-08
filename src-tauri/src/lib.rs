@@ -28,6 +28,7 @@ pub fn run() {
             commands::list_folders,
             commands::create_folder,
             commands::rename_folder,
+            commands::update_folder_color,
             commands::delete_folder,
             commands::list_notes,
             commands::get_note,
@@ -39,11 +40,15 @@ pub fn run() {
             commands::restore_note,
             commands::purge_note,
             commands::empty_trash,
+            commands::batch_soft_delete_notes,
+            commands::batch_restore_notes,
+            commands::batch_purge_notes,
             commands::save_attachment,
             commands::get_attachment,
             commands::delete_attachment,
             commands::export_backup_json,
             commands::import_backup_json,
+            commands::save_export_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running oneMemo application");

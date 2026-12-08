@@ -11,6 +11,7 @@ export interface Note {
 export interface Folder {
   id: string;
   name: string;
+  color?: string | null;
   sort_order: number;
   updated_at: number;
   deleted_at: number | null;

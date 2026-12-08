@@ -1,28 +1,29 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { isImeConfirmEvent } from '../editor/ime';
+  import { DEFAULT_FOLDER_COLOR, FOLDER_COLOR_PRESETS } from '../folderColors';
   import type { Folder, NavView, ThemePreference } from '../types';
+  import BrandLogo from './BrandLogo.svelte';
 
   interface Props {
     folders: Folder[];
     activeNav: NavView;
     allCount: number;
-    pinnedCount: number;
     trashCount: number;
     folderCounts: Record<string, number>;
     theme: ThemePreference;
-    isNative: boolean;
     canInline: boolean;
     inlineOpen: boolean;
     drawerOpen: boolean;
     resizing?: boolean;
     onSelectNav: (nav: NavView) => void;
-    onCreateFolder: (name: string) => void;
+    onCreateFolder: (name: string, color: string | null) => void;
     onRenameFolder: (id: string, name: string) => void;
+    onUpdateFolderColor: (id: string, color: string | null) => void;
     onDeleteFolder: (id: string) => void;
     onExportBackup: () => void;
     onImportBackupFile: (file: File) => void;
-    onCycleTheme: () => void;
+    onCycleTheme: (origin?: { x: number; y: number }) => void;
     onCloseMobile: () => void;
   }
 
@@ -30,11 +31,9 @@
     folders,
     activeNav,
     allCount,
-    pinnedCount,
     trashCount,
     folderCounts,
     theme,
-    isNative,
     canInline,
     inlineOpen,
     drawerOpen,
@@ -42,6 +41,7 @@
     onSelectNav,
     onCreateFolder,
     onRenameFolder,
+    onUpdateFolderColor,
     onDeleteFolder,
     onExportBackup,
     onImportBackupFile,
@@ -51,6 +51,7 @@
 
   let addingFolder = $state(false);
   let newFolderName = $state('');
+  let newFolderColor = $state<string>(DEFAULT_FOLDER_COLOR);
   let addFolderError = $state('');
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let cancelAddGuard = false;
@@ -64,6 +65,7 @@
   let editCompEndAt: number | null = null;
 
   let backupFileInput = $state<HTMLInputElement | null>(null);
+  let backupTooltipDismissed = $state(false);
 
   // Delete folder confirmation <dialog> state
   let pendingDeleteFolder = $state<Folder | null>(null);
@@ -88,8 +90,8 @@
     anchor: HTMLButtonElement | null = null,
     flipAboveTop?: number
   ): void {
-    const menuWidth = 128;
-    const menuHeight = 84;
+    const menuWidth = 176;
+    const menuHeight = 140;
     const margin = 8;
 
     let left = x;
@@ -194,6 +196,7 @@
     cancelRenameFolder();
     addingFolder = true;
     newFolderName = '';
+    newFolderColor = DEFAULT_FOLDER_COLOR;
     addFolderError = '';
     cancelAddGuard = false;
     requestAnimationFrame(() => folderInputEl?.focus());
@@ -225,7 +228,7 @@
       return;
     }
     cancelAddGuard = true;
-    onCreateFolder(trimmed);
+    onCreateFolder(trimmed, newFolderColor);
     newFolderName = '';
     addFolderError = '';
     addingFolder = false;
@@ -352,6 +355,7 @@
   ></button>
 {/if}
 
+{#key canInline}
 <div
   class="{canInline
     ? 'relative h-full shrink-0 sidebar-shell-inline'
@@ -365,103 +369,96 @@
     class="{canInline ? 'pane-sidebar-inline' : 'w-[224px] shadow-2xl'} h-full flex flex-col border-r"
     style="background: var(--m-sidebar); border-color: var(--m-border);"
   >
-  <!-- Brand & Local Status -->
-  <div class="h-12 px-3.5 flex items-center justify-between shrink-0">
-    <div class="flex items-center gap-2 min-w-0">
-      <span
-        class="inline-flex items-center justify-center w-6 h-6 rounded-lg shrink-0"
-        style="background: var(--m-accent-soft); color: var(--m-accent);"
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-          <line x1="8" y1="13" x2="16" y2="13" />
-          <line x1="8" y1="17" x2="13" y2="17" />
-        </svg>
-      </span>
-      <span class="text-sm font-semibold tracking-tight truncate">oneMemo</span>
+  <!-- Brand & Theme Toggle -->
+  <div class="h-12 px-3 flex items-center justify-between gap-2 shrink-0">
+    <div class="flex items-center min-w-0">
+      <BrandLogo class="h-7 w-auto shrink-0" />
     </div>
 
-    {#if !canInline}
+    <div class="flex items-center gap-0.5 shrink-0">
       <button
         type="button"
-        class="p-1 rounded-md"
+        class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
         style="color: var(--m-muted);"
-        aria-label="关闭侧栏"
-        onclick={onCloseMobile}
+        aria-label="切换外观主题（当前：{themeLabel}）"
+        onclick={(e) => {
+          const rect = (e.currentTarget as HTMLButtonElement).getBoundingClientRect();
+          onCycleTheme({
+            x: rect.left + rect.width / 2,
+            y: rect.top + rect.height / 2,
+          });
+        }}
       >
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
-        </svg>
+        {#if theme === 'light'}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <line x1="12" y1="2" x2="12" y2="4.5" />
+            <line x1="12" y1="19.5" x2="12" y2="22" />
+            <line x1="4.93" y1="4.93" x2="6.7" y2="6.7" />
+            <line x1="17.3" y1="17.3" x2="19.07" y2="19.07" />
+            <line x1="2" y1="12" x2="4.5" y2="12" />
+            <line x1="19.5" y1="12" x2="22" y2="12" />
+            <line x1="4.93" y1="19.07" x2="6.7" y2="17.3" />
+            <line x1="17.3" y1="6.7" x2="19.07" y2="4.93" />
+          </svg>
+        {:else if theme === 'dark'}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        {:else}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+          </svg>
+        {/if}
       </button>
-    {/if}
+
+      {#if !canInline}
+        <button
+          type="button"
+          class="touch-btn flex items-center justify-center rounded-lg"
+          style="color: var(--m-muted);"
+          aria-label="关闭侧栏"
+          onclick={onCloseMobile}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      {/if}
+    </div>
   </div>
 
   <!-- Smart Views -->
   <nav class="px-2.5 space-y-0.5" aria-label="智能分类">
     <button
       type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
+      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-sm transition-colors"
       style="background: {activeNav === 'all' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'all' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'all' ? '500' : '400'};"
       onclick={() => onSelectNav('all')}
     >
-      <span class="flex items-center gap-2.5">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color: {activeNav === 'all' ? 'var(--m-accent)' : 'currentColor'};">
+      <span class="flex items-center gap-2.5 min-w-0">
+        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0" style="color: {activeNav === 'all' ? 'var(--m-accent)' : 'currentColor'};">
           <path d="M4 6h16M4 12h16M4 18h10" />
         </svg>
-        <span>全部备忘录</span>
+        <span class="truncate">全部备忘录</span>
       </span>
-      <span class="tabular-nums opacity-75">{allCount}</span>
-    </button>
-
-    <button
-      type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
-      style="background: {activeNav === 'pinned' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'pinned' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'pinned' ? '500' : '400'};"
-      onclick={() => onSelectNav('pinned')}
-    >
-      <span class="flex items-center gap-2.5">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color: {activeNav === 'pinned' ? 'var(--m-accent)' : 'currentColor'};">
-          <path d="M12 17v5" />
-          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-        </svg>
-        <span>置顶</span>
-      </span>
-      <span class="tabular-nums opacity-75">{pinnedCount}</span>
-    </button>
-
-    <button
-      type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-xs transition-colors"
-      style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'trash' ? '500' : '400'};"
-      onclick={() => onSelectNav('trash')}
-    >
-      <span class="flex items-center gap-2.5">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="color: {activeNav === 'trash' ? 'var(--m-accent)' : 'currentColor'};">
-          <polyline points="3 6 5 6 21 6" />
-          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-          <path d="M10 11v6M14 11v6" />
-          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-        </svg>
-        <span>最近删除</span>
-      </span>
-      <span class="tabular-nums opacity-75">{trashCount}</span>
+      <span class="tabular-nums opacity-75 shrink-0">{allCount}</span>
     </button>
   </nav>
 
   <!-- Folders Header -->
   <div class="mt-5 px-4 flex items-center justify-between">
-    <span class="text-xs font-medium" style="color: var(--m-muted);">文件夹</span>
+    <span class="text-[13px] font-medium" style="color: var(--m-muted);">文件夹</span>
     <button
       type="button"
       class="p-1 rounded-md transition-colors hover:opacity-80"
       style="color: var(--m-muted);"
-      title="新建文件夹"
       aria-label="新建文件夹"
       onclick={openAddFolder}
     >
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <line x1="12" y1="5" x2="12" y2="19" />
         <line x1="5" y1="12" x2="19" y2="12" />
       </svg>
@@ -470,34 +467,73 @@
 
   {#if addingFolder}
     <div class="px-2.5 mt-1.5">
-      <input
-        bind:this={folderInputEl}
-        bind:value={newFolderName}
-        type="text"
-        placeholder="输入名称，回车新建"
-        aria-invalid={Boolean(addFolderError)}
-        class="w-full px-2.5 py-1.5 rounded-lg text-xs border outline-none"
-        style="background: var(--m-card); border-color: {addFolderError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
-        oninput={() => {
-          addFolderError = isDuplicateName(newFolderName) ? '已存在同名文件夹' : '';
-        }}
-        oncompositionend={(e) => {
-          addCompEndAt = e.timeStamp;
-        }}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') {
-            if (isImeConfirmEvent(e, addCompEndAt)) return;
-            e.preventDefault();
-            submitFolder(false);
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            cancelAddFolder();
-          }
-        }}
-        onblur={() => submitFolder(true)}
-      />
+      <div
+        class="rounded-xl border p-2 space-y-2"
+        style="background: var(--m-card); border-color: {addFolderError ? 'var(--m-danger)' : 'var(--m-accent)'};"
+      >
+        <div class="flex items-center gap-2">
+          <svg
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            fill-opacity="0.2"
+            stroke="currentColor"
+            stroke-width="1.9"
+            class="shrink-0"
+            style="color: {newFolderColor};"
+          >
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          <input
+            bind:this={folderInputEl}
+            bind:value={newFolderName}
+            type="text"
+            placeholder="输入名称，回车新建"
+            aria-invalid={Boolean(addFolderError)}
+            class="flex-1 min-w-0 bg-transparent text-sm outline-none"
+            style="color: var(--m-fg);"
+            oninput={() => {
+              addFolderError = isDuplicateName(newFolderName) ? '已存在同名文件夹' : '';
+            }}
+            oncompositionend={(e) => {
+              addCompEndAt = e.timeStamp;
+            }}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                if (isImeConfirmEvent(e, addCompEndAt)) return;
+                e.preventDefault();
+                submitFolder(false);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelAddFolder();
+              }
+            }}
+            onblur={() => submitFolder(true)}
+          />
+        </div>
+        <div class="flex items-center justify-between gap-1 pt-0.5" role="radiogroup" aria-label="选择文件夹颜色">
+          {#each FOLDER_COLOR_PRESETS as preset (preset.id)}
+            {@const picked = newFolderColor === preset.value}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={picked}
+              aria-label={preset.label}
+              class="w-4 h-4 rounded-full transition-transform hover:scale-110"
+              style="
+                background: {preset.value};
+                box-shadow: {picked ? `0 0 0 2px var(--m-card), 0 0 0 3.5px ${preset.value}` : 'none'};
+              "
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => (newFolderColor = preset.value)}
+            ></button>
+          {/each}
+        </div>
+      </div>
       {#if addFolderError}
-        <p class="mt-1 px-1 text-[11px]" style="color: var(--m-danger);" role="alert">{addFolderError}</p>
+        <p class="mt-1 px-1 text-xs" style="color: var(--m-danger);" role="alert">{addFolderError}</p>
       {/if}
     </div>
   {/if}
@@ -523,7 +559,7 @@
             type="text"
             aria-label="重命名文件夹"
             aria-invalid={Boolean(editFolderError)}
-            class="w-full px-2.5 py-1.5 rounded-lg text-xs border outline-none"
+            class="w-full px-2.5 py-1.5 rounded-lg text-sm border outline-none"
             style="background: var(--m-card); border-color: {editFolderError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
             oninput={() => {
               editFolderError = isDuplicateName(editFolderName, folder.id) ? '已存在同名文件夹' : '';
@@ -544,13 +580,13 @@
             onblur={() => submitRenameFolder(folder, true)}
           />
           {#if editFolderError}
-            <p class="mt-1 px-1 text-[11px]" style="color: var(--m-danger);" role="alert">{editFolderError}</p>
+            <p class="mt-1 px-1 text-xs" style="color: var(--m-danger);" role="alert">{editFolderError}</p>
           {/if}
         </div>
       {:else}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="rounded-lg flex items-center justify-between text-xs transition-colors select-none"
+          class="rounded-lg flex items-center justify-between text-sm transition-colors select-none"
           style="background: {activeNav === folder.id ? 'var(--m-active)' : hoveredFolderId === folder.id || menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onmousedown={(e) => {
             if (e.button === 2) e.preventDefault();
@@ -570,7 +606,18 @@
             onclick={() => onSelectNav(folder.id)}
             ondblclick={() => startRenameFolder(folder)}
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="shrink-0" style="color: {activeNav === folder.id ? 'var(--m-accent)' : 'currentColor'};">
+            <svg
+              aria-hidden="true"
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill={folder.color ? 'currentColor' : 'none'}
+              fill-opacity={folder.color ? '0.18' : '0'}
+              stroke="currentColor"
+              stroke-width="1.8"
+              class="shrink-0"
+              style="color: {folder.color ?? (activeNav === folder.id ? 'var(--m-accent)' : 'currentColor')};"
+            >
               <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
             </svg>
             <span class="truncate">{folder.name}</span>
@@ -583,7 +630,6 @@
                 ? 'opacity-100 pointer-events-auto'
                 : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} p-1 rounded"
               style="background: {menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: var(--m-muted);"
-              title="更多操作"
               aria-label="文件夹 {folder.name} 更多操作"
               aria-expanded={menuFolder?.id === folder.id}
               onmousedown={(e) => e.preventDefault()}
@@ -592,7 +638,7 @@
                 openFolderMenu(folder, e.currentTarget as HTMLButtonElement);
               }}
             >
-              <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
                 <circle cx="5" cy="12" r="2" />
                 <circle cx="12" cy="12" r="2" />
                 <circle cx="19" cy="12" r="2" />
@@ -605,46 +651,108 @@
     {/each}
   </div>
 
-  <!-- Local Backup Export / Import -->
-  <div class="px-2.5 py-2 border-t flex items-center gap-1.5 text-xs shrink-0" style="border-color: var(--m-border);">
-    <button
-      type="button"
-      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity text-center hover:opacity-85"
-      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
-      title="导出全部文件夹、备忘录与图片为 JSON 备份"
-      onclick={onExportBackup}
-    >
-      导出备份
-    </button>
-    <button
-      type="button"
-      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity text-center hover:opacity-85"
-      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
-      title="从 JSON 备份文件合并导入本地数据"
-      onclick={() => backupFileInput?.click()}
-    >
-      导入备份
-    </button>
-  </div>
+  <!-- Bottom Utility Bar: Backup Export/Import (Left) & Trash (Right) -->
+  <div
+    role="group"
+    aria-label="数据备份与最近删除"
+    class="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
+    style="border-color: var(--m-border);"
+    onpointerleave={() => (backupTooltipDismissed = false)}
+  >
+    <div class="flex items-center gap-1.5">
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="color: var(--m-muted);"
+          aria-label="导出备份"
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={onExportBackup}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          导出备份
+        </span>
+      </div>
 
-  <!-- Footer: Theme Switch & Storage Indicator -->
-  <div class="p-3 border-t flex items-center justify-between gap-2 text-xs shrink-0" style="border-color: var(--m-border); color: var(--m-muted);">
-    <span class="flex items-center gap-1.5 truncate" title={isNative ? '本地 SQLite (WAL + FTS5)' : '浏览器预览存储'}>
-      <span class="w-2 h-2 rounded-full shrink-0" style="background: var(--m-success);"></span>
-      <span class="truncate">{isNative ? 'SQLite 本地优先' : '本地预览模式'}</span>
-    </span>
-    <button
-      type="button"
-      class="px-2 py-1 rounded-md border text-xs transition-colors shrink-0"
-      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
-      title="切换外观主题：跟随系统 / 浅色 / 深色"
-      onclick={onCycleTheme}
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="color: var(--m-muted);"
+          aria-label="导入备份"
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={() => backupFileInput?.click()}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          导入备份
+        </span>
+      </div>
+    </div>
+
+    <div
+      class="relative icon-tooltip-group"
+      class:tooltip-dismissed={backupTooltipDismissed}
     >
-      {themeLabel}
-    </button>
+      <button
+        type="button"
+        class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-accent)' : 'var(--m-muted)'};"
+        aria-label="最近删除{trashCount > 0 ? `（${trashCount}）` : ''}"
+        aria-pressed={activeNav === 'trash'}
+        onkeydown={(e) => {
+          if (e.key === 'Escape') backupTooltipDismissed = true;
+        }}
+        onclick={() => onSelectNav('trash')}
+      >
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="3 6 5 6 21 6" />
+          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+          <path d="M10 11v6M14 11v6" />
+          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+        </svg>
+      </button>
+      <span
+        aria-hidden="true"
+        class="icon-hover-tooltip absolute bottom-full right-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+        style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+      >
+        最近删除{trashCount > 0 ? ` (${trashCount})` : ''}
+      </span>
+    </div>
   </div>
   </aside>
 </div>
+{/key}
 
 <!-- Folder Row More Actions Popover (Rename / Delete) -->
 <div
@@ -660,7 +768,33 @@
   "
 >
   {#if menuFolder}
-    <div class="w-32 p-1 space-y-0.5 text-xs">
+    <div class="w-44 p-1.5 space-y-0.5 text-sm">
+      <div
+        class="px-2 pt-1.5 pb-2 mb-1 border-b flex items-center justify-between gap-1"
+        style="border-color: var(--m-border);"
+        role="radiogroup"
+        aria-label="修改文件夹颜色"
+      >
+        {#each FOLDER_COLOR_PRESETS as preset (preset.id)}
+          {@const picked = menuFolder.color === preset.value}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={picked}
+            aria-label={preset.label}
+            class="w-3.5 h-3.5 rounded-full transition-transform hover:scale-115"
+            style="
+              background: {preset.value};
+              box-shadow: {picked ? `0 0 0 2px var(--m-card), 0 0 0 3.5px ${preset.value}` : 'none'};
+            "
+            onclick={() => {
+              const target = menuFolder;
+              closeFolderMenu();
+              if (target) onUpdateFolderColor(target.id, preset.value);
+            }}
+          ></button>
+        {/each}
+      </div>
       <button
         type="button"
         class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
@@ -671,7 +805,7 @@
           if (target) startRenameFolder(target);
         }}
       >
-        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M12 20h9" />
           <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
         </svg>
@@ -687,7 +821,7 @@
           if (target) void requestDeleteFolder(target);
         }}
       >
-        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <polyline points="3 6 5 6 21 6" />
           <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
           <path d="M10 11v6M14 11v6" />
@@ -723,10 +857,10 @@
       class="rounded-2xl border p-5"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
-      <h1 id="delete-folder-title" class="text-sm font-semibold mb-2">
+      <h1 id="delete-folder-title" class="text-base font-semibold mb-2">
         删除文件夹「{pendingDeleteFolder.name}」？
       </h1>
-      <p class="text-xs leading-relaxed mb-5" style="color: var(--m-muted);">
+      <p class="text-sm leading-relaxed mb-5" style="color: var(--m-muted);">
         {#if affectedCount > 0}
           该文件夹中的 <strong style="color: var(--m-fg);">{affectedCount}</strong> 条备忘录将移至未分类保留，不会被删除。
         {:else}
@@ -739,7 +873,7 @@
           type="submit"
           value="cancel"
           autofocus
-          class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85"
+          class="px-3.5 py-1.5 rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
           style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
         >
           取消
@@ -747,10 +881,10 @@
         <button
           type="submit"
           value="confirm"
-          class="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90"
+          class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
           style="background: var(--m-danger); color: #ffffff;"
         >
-          确认删除
+          删除
         </button>
       </form>
     </div>

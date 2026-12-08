@@ -261,13 +261,13 @@ button {
 }
 
 :root {
-  --touch-target: 28px;
+  --touch-target: 32px;
   --kb-offset: 0px;
 }
 
 @media (pointer: coarse) {
   :root {
-    --touch-target: 40px;
+    --touch-target: 42px;
   }
 }
 
@@ -356,6 +356,14 @@ dialog:modal {
   color: var(--m-fg);
 }
 
+dialog.lightbox-dialog:modal {
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  width: fit-content;
+  height: fit-content;
+  overflow: visible;
+}
+
 dialog::backdrop {
   background: rgba(0, 0, 0, 0.42);
   backdrop-filter: blur(3px);
@@ -417,7 +425,7 @@ dialog::backdrop {
 }
 
 .block-h1 {
-  font-size: 1.625rem;
+  font-size: 1.75rem;
   font-weight: 700;
   line-height: 1.32;
   letter-spacing: -0.02em;
@@ -425,24 +433,24 @@ dialog::backdrop {
 }
 
 .block-h2 {
-  font-size: 1.25rem;
+  font-size: 1.375rem;
   font-weight: 650;
   line-height: 1.4;
   letter-spacing: -0.015em;
-  margin-top: 0.4rem;
+  margin-top: 0.45rem;
   text-wrap: balance;
 }
 
 .block-h3 {
-  font-size: 1.05rem;
+  font-size: 1.15rem;
   font-weight: 600;
   line-height: 1.45;
-  margin-top: 0.3rem;
+  margin-top: 0.35rem;
   text-wrap: balance;
 }
 
 .block-body {
-  font-size: 0.9375rem;
+  font-size: 1rem;
   line-height: 1.72;
   text-wrap: pretty;
 }
@@ -459,8 +467,8 @@ dialog::backdrop {
 }
 
 .check-circle {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 999px;
   border: 1.6px solid color-mix(in srgb, var(--m-muted) 65%, transparent);
   display: inline-flex;
@@ -470,7 +478,7 @@ dialog::backdrop {
   cursor: default;
   transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
   background: transparent;
-  margin-top: 4px;
+  margin-top: 3px;
 }
 
 .check-circle:hover {
@@ -692,12 +700,19 @@ mark.search-hl {
 
 .sidebar-drawer {
   transform: translateX(-100%);
-  transition: transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  visibility: hidden;
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    visibility 0s linear 220ms;
   pointer-events: none;
 }
 
 .sidebar-drawer.open {
   transform: translateX(0);
+  visibility: visible;
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    visibility 0s linear 0s;
   pointer-events: auto;
 }
 
@@ -734,22 +749,24 @@ mark.search-hl {
   background: var(--m-accent);
 }
 
-/* Sidebar folder & note list context menu popovers */
+/* Sidebar folder, note list & editor context menu popovers */
 .sidebar-folder-popover,
-.note-context-popover {
+.note-context-popover,
+.editor-context-popover {
   position: fixed;
   inset: auto;
   margin: 0;
   padding: 0;
   left: var(--sf-left, 16px);
   top: var(--sf-top, 16px);
-  z-index: 50;
+  z-index: 60;
   color: var(--m-fg);
 }
 
 @supports not selector(:popover-open) {
   .sidebar-folder-popover:not(.sidebar-folder-popover-open),
-  .note-context-popover:not(.note-context-popover-open) {
+  .note-context-popover:not(.note-context-popover-open),
+  .editor-context-popover:not(.editor-context-popover-open) {
     display: none;
   }
 }
@@ -783,9 +800,85 @@ mark.search-hl {
   .sidebar-backdrop,
   .sidebar-drawer,
   .collapsible-chevron,
-  .collapsible-body {
+  .collapsible-body,
+  .search-header-actions,
+  .search-expand-bar,
+  .icon-hover-tooltip {
     transition: none;
   }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/* Circular theme switch reveal (View Transitions API, centered on toggle button) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+/* Smooth right-to-left NoteList search bar reveal (zero text squishing) */
+.search-header-actions {
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity 160ms ease,
+    transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.search-header-actions.search-open {
+  opacity: 0;
+  transform: translateX(-6px);
+  pointer-events: none;
+}
+
+.search-expand-bar {
+  opacity: 0;
+  clip-path: inset(0 0 0 calc(100% - 32px) round 8px);
+  pointer-events: none;
+  transition:
+    clip-path 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 160ms ease;
+}
+
+.search-expand-bar.open {
+  opacity: 1;
+  clip-path: inset(0 0 0 0 round 8px);
+  pointer-events: auto;
+}
+
+/* Hover / focus tooltip for icon-only backup buttons (WCAG 1.4.13 compliant) */
+.icon-hover-tooltip {
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition:
+    opacity 140ms ease,
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.icon-tooltip-group:hover .icon-hover-tooltip,
+.icon-tooltip-group:focus-within .icon-hover-tooltip {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.icon-tooltip-group.tooltip-dismissed .icon-hover-tooltip {
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* In-note Find (Cmd/Ctrl+F) CSS Custom Highlight API (zero DOM mutation) */
@@ -814,7 +907,7 @@ mark.search-hl {
   padding: 0;
   border: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  font-size: 0.8125rem;
+  font-size: 0.9rem;
   line-height: 1.65;
   tab-size: 2;
   white-space: pre;

@@ -11,13 +11,16 @@
   } from '../editor/markdown';
   import {
     clampTableDims,
+    loadSlashUsage,
     matchSlashCommands,
+    recordSlashUsage,
     type SlashCommandItem,
     type SlashTriggerPayload,
+    type SlashUsageMap,
   } from '../editor/slashCommands';
   import { highlightCode } from '../editor/syntax';
   import { downloadNoteAsMarkdown, downloadNoteAsText } from '../export';
-  import { MOD_LABEL, SHIFT_MOD_LABEL } from '../platform';
+  import { MOD_LABEL } from '../platform';
   import type {
     CodeBlock,
     EditorBlock,
@@ -35,6 +38,7 @@
   interface Props {
     note: Note | null;
     folders: Folder[];
+    isTrashView?: boolean;
     onChangeContent: (noteId: string, content: string) => void;
     onEnsureNotePersisted?: () => Promise<string | null>;
     onMoveFolder: (noteId: string, folderId: string | null) => void;
@@ -50,6 +54,7 @@
   let {
     note,
     folders,
+    isTrashView = false,
     onChangeContent,
     onEnsureNotePersisted,
     onMoveFolder,
@@ -100,6 +105,16 @@
   let moreFbLeft = $state(16);
   let moreFbTop = $state(52);
 
+  // Editor right-click context menu (copy image / copy selected text)
+  type EditorContextPayload =
+    | { kind: 'image'; src: string; imgEl: HTMLImageElement | null; inLightbox: boolean }
+    | { kind: 'text'; text: string };
+  let editorContext = $state<EditorContextPayload | null>(null);
+  let editorContextPopoverEl = $state<HTMLDivElement | null>(null);
+  let lightboxContextMenuEl = $state<HTMLDivElement | null>(null);
+  let editorContextLeft = $state(16);
+  let editorContextTop = $state(16);
+
   // In-note Find bar (Cmd/Ctrl+F) state (CSS Custom Highlight API, zero DOM mutation)
   let findOpen = $state(false);
   let findQuery = $state('');
@@ -131,6 +146,7 @@
   let slashAnchor = $state({ x: 24, y: 80, top: 60 });
   let slashTableRows = $state(3);
   let slashTableCols = $state(3);
+  let slashUsage = $state<SlashUsageMap>(loadSlashUsage());
 
   // Toolbar table size picker popover state
   let toolbarTableOpen = $state(false);
@@ -165,6 +181,10 @@
   }
 
   export function dismissOverlays(): boolean {
+    if (editorContext) {
+      closeEditorContextMenu();
+      return true;
+    }
     if (lightboxDialogEl?.open) {
       lightboxDialogEl.close();
       return true;
@@ -313,7 +333,7 @@
     applyFindHighlights(true);
   }
 
-  const slashMatch = $derived(matchSlashCommands(slashQuery));
+  const slashMatch = $derived(matchSlashCommands(slashQuery, slashUsage));
   const slashItems = $derived(slashMatch.items);
   const slashParsedDims = $derived(slashMatch.parsedTableDims);
 
@@ -329,6 +349,7 @@
       redoStack = [];
       selectedRange = null;
       closeFind();
+      closeEditorContextMenu();
       closeMoreMenu();
       closeFolderMenu();
       closeSlashMenu();
@@ -346,6 +367,7 @@
       activeBlockIdx = 0;
       selectedRange = null;
       closeFind();
+      closeEditorContextMenu();
       closeMoreMenu();
       closeFolderMenu();
       closeSlashMenu();
@@ -477,6 +499,182 @@
     };
   });
 
+  $effect(() => {
+    if (!editorContext) return;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        !editorContextPopoverEl?.contains(target) &&
+        !lightboxContextMenuEl?.contains(target)
+      ) {
+        closeEditorContextMenu();
+      }
+    };
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeEditorContextMenu();
+      }
+    };
+    document.addEventListener('pointerdown', onDocPointerDown);
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
+  });
+
+  function closeEditorContextMenu(): void {
+    editorContext = null;
+    if (editorContextPopoverEl && supportsPopover) {
+      try {
+        if (editorContextPopoverEl.matches(':popover-open')) {
+          editorContextPopoverEl.hidePopover();
+        }
+      } catch {
+        // Ignore if already closed
+      }
+    }
+  }
+
+  function openEditorContextMenu(payload: EditorContextPayload, e: MouseEvent): void {
+    closeSlashMenu();
+    closeToolbarTablePicker();
+    closeFolderMenu();
+    closeMoreMenu();
+
+    const menuWidth = 140;
+    const menuHeight = 52;
+    const margin = 8;
+
+    let left = e.clientX;
+    if (left + menuWidth > window.innerWidth - margin) {
+      left = Math.max(margin, window.innerWidth - menuWidth - margin);
+    }
+    left = Math.max(margin, left);
+
+    let top = e.clientY;
+    if (top + menuHeight > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - menuHeight - margin);
+    }
+    top = Math.max(margin, top);
+
+    editorContextLeft = Math.round(left);
+    editorContextTop = Math.round(top);
+    editorContext = payload;
+
+    if (editorContextPopoverEl && supportsPopover) {
+      try {
+        if (payload.kind === 'image' && payload.inLightbox) {
+          // 模态灯箱内直接渲染在 <dialog> 内部，避免 Top Layer 外元素被 modal dialog 置为 inert
+          if (editorContextPopoverEl.matches(':popover-open')) {
+            editorContextPopoverEl.hidePopover();
+          }
+        } else if (!editorContextPopoverEl.matches(':popover-open')) {
+          editorContextPopoverEl.showPopover();
+        }
+      } catch {
+        // Ignore popover state errors
+      }
+    }
+  }
+
+  function handleEditorContextMenu(e: MouseEvent): void {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    // 1. 右键图片（正文图片或放大预览灯箱内的图片）
+    const imgEl =
+      target instanceof HTMLImageElement ? target : target.closest<HTMLImageElement>('img');
+    if (imgEl && (imgEl.currentSrc || imgEl.src)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const inLightbox = Boolean(lightboxDialogEl?.contains(imgEl));
+      openEditorContextMenu(
+        { kind: 'image', src: imgEl.currentSrc || imgEl.src, imgEl, inLightbox },
+        e
+      );
+      return;
+    }
+
+    // 2. 右键选中文字（跨块全选 / 代码块与输入框选区 / 富文本块内原生选区）
+    let selectedText = '';
+    if (selectedRange) {
+      selectedText = blocksToMarkdown(getSelectedBlocksSlice());
+    } else if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+      const start = target.selectionStart ?? 0;
+      const end = target.selectionEnd ?? 0;
+      if (end > start) {
+        selectedText = target.value.slice(start, end);
+      }
+    } else {
+      const sel = window.getSelection();
+      if (
+        sel &&
+        !sel.isCollapsed &&
+        sel.anchorNode &&
+        editorSectionEl?.contains(sel.anchorNode)
+      ) {
+        selectedText = sel.toString();
+      }
+    }
+
+    if (selectedText.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      openEditorContextMenu({ kind: 'text', text: selectedText }, e);
+      return;
+    }
+
+    // 3. 其余无选中内容区域不弹出任何菜单（由全局监听拦截系统弹窗）
+    if (editorContext) {
+      closeEditorContextMenu();
+    }
+  }
+
+  async function imageToPngBlob(src: string, existingImg: HTMLImageElement | null): Promise<Blob> {
+    const img =
+      existingImg && existingImg.complete && existingImg.naturalWidth > 0
+        ? existingImg
+        : await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.crossOrigin = 'anonymous';
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('load image failed'));
+            el.src = src;
+          });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth || img.width;
+    canvas.height = img.naturalHeight || img.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('canvas context unavailable');
+    ctx.drawImage(img, 0, 0);
+
+    return new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('canvas toBlob failed'));
+      }, 'image/png');
+    });
+  }
+
+  async function copyImageToClipboard(
+    src: string,
+    existingImg: HTMLImageElement | null
+  ): Promise<void> {
+    try {
+      if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+        throw new Error('clipboard image write unsupported');
+      }
+      const pngBlob = await imageToPngBlob(src, existingImg);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      onNotify('已复制图片');
+    } catch {
+      onNotify('复制图片失败，请重试');
+    }
+  }
+
   function getSelectedBlocksSlice(): EditorBlock[] {
     if (!selectedRange || blocks.length === 0) return [];
     const start = Math.max(0, Math.min(selectedRange.start, blocks.length - 1));
@@ -514,7 +712,9 @@
   $effect(() => {
     if (!selectedRange) return;
 
-    const clearSelectionState = () => {
+    const clearSelectionState = (e: PointerEvent) => {
+      if (e.button === 2) return;
+      if (editorContextPopoverEl?.contains(e.target as Node)) return;
       selectedRange = null;
     };
 
@@ -590,10 +790,12 @@
 
   const activeIsCodeBlock = $derived(blocks[activeBlockIdx]?.type === 'code');
 
-  const currentFolderLabel = $derived.by(() => {
-    if (!note?.folder_id) return '未分类';
-    return folders.find((f) => f.id === note.folder_id)?.name ?? '未分类';
+  const currentFolder = $derived.by((): Folder | null => {
+    if (!note?.folder_id) return null;
+    return folders.find((f) => f.id === note.folder_id) ?? null;
   });
+
+  const currentFolderLabel = $derived(currentFolder?.name ?? '未分类');
 
   function toggleFolderMenu(): void {
     if (isTrash || !note) return;
@@ -606,7 +808,7 @@
     closeMoreMenu();
     if (folderBtnEl && typeof window !== 'undefined') {
       const rect = folderBtnEl.getBoundingClientRect();
-      const menuWidth = 176;
+      const menuWidth = 192;
       folderFbLeft = Math.max(10, Math.min(rect.left, window.innerWidth - menuWidth - 10));
       folderFbTop = Math.round(rect.bottom + 6);
     }
@@ -646,7 +848,7 @@
     closeFolderMenu();
     if (moreBtnEl && typeof window !== 'undefined') {
       const rect = moreBtnEl.getBoundingClientRect();
-      const menuWidth = 192;
+      const menuWidth = 200;
       moreFbLeft = Math.max(
         10,
         Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 10)
@@ -1559,6 +1761,7 @@
 
     const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
     closeSlashMenu();
+    slashUsage = recordSlashUsage(item.id, slashUsage);
 
     if (item.id === 'image') {
       const copy = [...blocks];
@@ -1606,6 +1809,7 @@
     const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
     const isRemainingEmpty = stripHtmlToText(cleanedHtml).trim() === '';
     closeSlashMenu();
+    slashUsage = recordSlashUsage('table', slashUsage);
 
     const { rows: safeRows, cols: safeCols } = clampTableDims(rows, cols);
     const tableBlock = buildTableBlock(safeRows, safeCols);
@@ -1649,7 +1853,7 @@
     toolbarTableCols = 3;
     if (toolbarTableBtnEl && typeof window !== 'undefined') {
       const rect = toolbarTableBtnEl.getBoundingClientRect();
-      const panelWidth = 236;
+      const panelWidth = 252;
       toolbarTableFbLeft = Math.max(
         10,
         Math.min(rect.right - panelWidth, window.innerWidth - panelWidth - 10)
@@ -1868,7 +2072,6 @@
     if (type === 'h3') return '小标题';
     if (type === 'todo') return '待办事项...';
     if (type === 'quote') return '引用内容...';
-    if (idx === 1 && blocks.length === 2) return '开始输入，键入 / 快捷插入表格与格式，支持 # 标题、[] 待办、粘贴图片...';
     return '';
   }
 
@@ -1887,6 +2090,7 @@
   class="flex-1 min-w-0 flex flex-col h-full relative outline-none"
   style="background: var(--m-editor);"
   onkeydown={handleEditorKeyDown}
+  oncontextmenu={handleEditorContextMenu}
   ondragover={(e) => {
     if (!isTrash && note) {
       e.preventDefault();
@@ -1931,11 +2135,11 @@
     <div class="flex items-center gap-2 min-w-0">
       <button
         type="button"
-        class="min-[560px]:hidden touch-btn inline-flex items-center gap-0.5 pr-1.5 rounded-lg text-xs font-medium"
+        class="min-[560px]:hidden touch-btn inline-flex items-center gap-0.5 pr-1.5 rounded-lg text-sm font-medium"
         style="color: var(--m-accent);"
         onclick={onBackMobile}
       >
-        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
           <polyline points="15 18 9 12 15 6" />
         </svg>
         <span>返回</span>
@@ -1950,16 +2154,32 @@
           data-keep-draft="true"
           aria-label="选择文件夹"
           aria-expanded={folderMenuOpen}
-          class="folder-picker-anchor inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-md outline-none max-w-[160px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
+          class="folder-picker-anchor inline-flex items-center gap-1.5 text-[13px] px-2.5 py-1.5 rounded-md outline-none max-w-[176px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
           style="background: {folderMenuOpen ? 'var(--m-active)' : 'var(--m-hover)'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={toggleFolderMenu}
         >
+          {#if currentFolder}
+            <svg
+              aria-hidden="true"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill={currentFolder.color ? 'currentColor' : 'none'}
+              fill-opacity={currentFolder.color ? '0.2' : '0'}
+              stroke="currentColor"
+              stroke-width="2"
+              class="shrink-0"
+              style="color: {currentFolder.color ?? 'currentColor'};"
+            >
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+            </svg>
+          {/if}
           <span class="truncate">{currentFolderLabel}</span>
           {#if !isTrash}
             <svg
               aria-hidden="true"
-              width="11"
-              height="11"
+              width="13"
+              height="13"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -1984,7 +2204,7 @@
             border-color: var(--m-border);
           "
         >
-          <div class="w-44 max-h-64 overflow-y-auto thin-scroll p-1 space-y-0.5 text-xs">
+          <div class="w-48 max-h-64 overflow-y-auto thin-scroll p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
               class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
@@ -1996,7 +2216,7 @@
             >
               <span class="truncate">未分类</span>
               {#if !note.folder_id}
-                <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
               {/if}
@@ -2011,9 +2231,25 @@
                   onMoveFolder(note.id, f.id);
                 }}
               >
-                <span class="truncate">{f.name}</span>
+                <span class="flex items-center gap-2 min-w-0">
+                  <svg
+                    aria-hidden="true"
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill={f.color ? 'currentColor' : 'none'}
+                    fill-opacity={f.color ? '0.2' : '0'}
+                    stroke="currentColor"
+                    stroke-width="2"
+                    class="shrink-0"
+                    style="color: {f.color ?? 'currentColor'};"
+                  >
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span class="truncate">{f.name}</span>
+                </span>
                 {#if note.folder_id === f.id}
-                  <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
                 {/if}
@@ -2021,10 +2257,6 @@
             {/each}
           </div>
         </div>
-
-        {#if isTrash}
-          <span class="text-xs truncate" style="color: var(--m-muted);">废纸篓只读</span>
-        {/if}
       {/if}
     </div>
 
@@ -2033,9 +2265,9 @@
         <!-- Aa Format Panel Toggle (Desktop inline; mobile puts it on bottom thumb bar) -->
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex px-2 py-1 rounded-lg text-xs font-semibold transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center px-2 rounded-lg text-sm font-semibold transition-colors"
           style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-muted)'};"
-          title="排版格式（多级标题 / 加粗 / 斜体 / 列表）"
+          aria-label="排版格式"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => (showFormatBar = !showFormatBar)}
         >
@@ -2044,14 +2276,13 @@
 
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex p-1.5 rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center rounded-lg transition-colors"
           style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-muted)'};"
-          title="待办清单"
           aria-label="待办清单"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => setActiveBlockType('todo')}
         >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <circle cx="12" cy="12" r="9" />
             <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
           </svg>
@@ -2060,15 +2291,14 @@
         <button
           bind:this={toolbarTableBtnEl}
           type="button"
-          class="hidden min-[560px]:inline-flex toolbar-table-anchor p-1.5 rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex toolbar-table-anchor touch-btn items-center justify-center rounded-lg transition-colors"
           style="background: {toolbarTableOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {toolbarTableOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
-          title="插入表格（选择行列数，或输入 /table）"
           aria-label="插入表格"
           aria-expanded={toolbarTableOpen}
           onmousedown={(e) => e.preventDefault()}
           onclick={toggleToolbarTablePicker}
         >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <rect x="3" y="4" width="18" height="16" rx="2" />
             <line x1="3" y1="10" x2="21" y2="10" />
             <line x1="3" y1="15" x2="21" y2="15" />
@@ -2111,13 +2341,12 @@
 
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex p-1.5 rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center rounded-lg transition-colors"
           style="color: var(--m-muted);"
-          title="插入图片（也可直接粘贴或拖拽图片）"
           aria-label="插入图片"
           onclick={() => fileInputEl?.click()}
         >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
             <rect x="3" y="3" width="18" height="18" rx="2" />
             <circle cx="8.5" cy="8.5" r="1.5" />
             <polyline points="21 15 16 10 5 21" />
@@ -2133,12 +2362,11 @@
           data-keep-draft="true"
           class="more-menu-anchor touch-btn flex items-center justify-center rounded-lg transition-colors"
           style="background: {moreMenuOpen ? 'var(--m-hover)' : 'transparent'}; color: {moreMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
-          title="更多操作"
           aria-label="更多操作"
           aria-expanded={moreMenuOpen}
           onclick={toggleMoreMenu}
         >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
             <circle cx="5" cy="12" r="1.8" />
             <circle cx="12" cy="12" r="1.8" />
             <circle cx="19" cy="12" r="1.8" />
@@ -2158,61 +2386,66 @@
             border-color: var(--m-border);
           "
         >
-          <div class="w-48 p-1 space-y-0.5 text-xs">
+          <div class="w-48 p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
-              class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 text-left transition-colors hover:opacity-85"
+              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-fg)'};"
               onclick={() => {
                 closeMoreMenu();
                 onTogglePin(note.id);
               }}
             >
-              <span class="flex items-center gap-2">
-                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                  <path d="M12 17v5" />
-                  <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                </svg>
-                <span>{note.is_pinned ? '取消置顶' : '置顶备忘录'}</span>
-              </span>
-              <span class="text-[11px] opacity-55">{MOD_LABEL}P</span>
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path d="M12 17v5" />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+              <span>{note.is_pinned ? '取消置顶' : '置顶'}</span>
             </button>
 
             <button
               type="button"
               class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-fg);"
-              onclick={() => {
-                downloadNoteAsMarkdown(note);
+              onclick={async () => {
                 closeMoreMenu();
-                onNotify('已导出 Markdown 文件');
+                try {
+                  const savedPath = await downloadNoteAsMarkdown(note);
+                  onNotify(`已导出 Markdown 至 ${savedPath}`);
+                } catch {
+                  onNotify('导出 Markdown 失败，请重试');
+                }
               }}
             >
-              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span>导出 Markdown (.md)</span>
+              <span>导出 Markdown</span>
             </button>
 
             <button
               type="button"
               class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-fg);"
-              onclick={() => {
-                downloadNoteAsText(note);
+              onclick={async () => {
                 closeMoreMenu();
-                onNotify('已导出纯文本文件');
+                try {
+                  const savedPath = await downloadNoteAsText(note);
+                  onNotify(`已导出纯文本 至 ${savedPath}`);
+                } catch {
+                  onNotify('导出纯文本失败，请重试');
+                }
               }}
             >
-              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
                 <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                 <polyline points="14 2 14 8 20 8" />
                 <line x1="8" y1="13" x2="16" y2="13" />
                 <line x1="8" y1="17" x2="13" y2="17" />
               </svg>
-              <span>导出纯文本 (.txt)</span>
+              <span>导出纯文本</span>
             </button>
 
             <div class="my-1 border-t" style="border-color: var(--m-border);"></div>
@@ -2226,12 +2459,12 @@
                 onSoftDelete(note.id);
               }}
             >
-              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
                 <polyline points="3 6 5 6 21 6" />
                 <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
                 <path d="M10 11v6M14 11v6" />
               </svg>
-              <span>移至最近删除</span>
+              <span>删除</span>
             </button>
           </div>
         </div>
@@ -2240,7 +2473,7 @@
       <div class="flex items-center gap-1.5">
         <button
           type="button"
-          class="touch-btn px-2.5 py-1 rounded-lg text-xs font-medium"
+          class="touch-btn px-3 py-1 rounded-lg text-[13px] font-medium"
           style="background: var(--m-accent-soft); color: var(--m-accent);"
           onclick={() => onRestore(note.id)}
         >
@@ -2248,7 +2481,7 @@
         </button>
         <button
           type="button"
-          class="touch-btn px-2.5 py-1 rounded-lg text-xs font-medium"
+          class="touch-btn px-3 py-1 rounded-lg text-[13px] font-medium"
           style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
           onclick={() => onPurge(note.id)}
         >
@@ -2262,15 +2495,15 @@
   {#if note && findOpen}
     <div
       data-keep-draft="true"
-      class="absolute top-14 right-4 z-30 w-[min(296px,calc(100%-24px))] rounded-xl border px-2 py-1.5 shadow-xl flex items-center gap-1.5 text-xs"
+      class="absolute top-14 right-4 z-30 w-[min(320px,calc(100%-24px))] rounded-xl border px-2.5 py-1.5 shadow-xl flex items-center gap-1.5 text-sm"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
       <div class="relative flex-1 flex items-center min-w-0">
         <svg
           aria-hidden="true"
           class="absolute left-2 pointer-events-none"
-          width="13"
-          height="13"
+          width="15"
+          height="15"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -2286,7 +2519,7 @@
           type="text"
           aria-label="在当前备忘录中查找"
           placeholder="查找..."
-          class="w-full pl-7 pr-12 py-1 rounded-lg text-xs outline-none bg-transparent"
+          class="w-full pl-8 pr-12 py-1 rounded-lg text-sm outline-none bg-transparent"
           style="color: var(--m-fg);"
           oncompositionend={(e) => {
             findCompEndAt = e.timeStamp;
@@ -2311,7 +2544,7 @@
         />
         {#if findQuery.trim()}
           <span
-            class="absolute right-1 text-[11px] tabular-nums pointer-events-none"
+            class="absolute right-1 text-xs tabular-nums pointer-events-none"
             style="color: {findMatchesCount > 0 ? 'var(--m-muted)' : 'var(--m-danger)'};"
           >
             {findMatchesCount > 0 ? `${findActiveIdx + 1}/${findMatchesCount}` : '0/0'}
@@ -2325,38 +2558,35 @@
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-1 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
-          title="上一个 (Shift+Enter)"
           aria-label="上一个匹配"
           onclick={() => stepFindMatch(-1)}
         >
-          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="18 15 12 9 6 15" />
           </svg>
         </button>
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-1 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
-          title="下一个 (Enter)"
           aria-label="下一个匹配"
           onclick={() => stepFindMatch(1)}
         >
-          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="6 9 12 15 18 9" />
           </svg>
         </button>
         <button
           type="button"
-          class="p-1 rounded-md transition-colors hover:opacity-80"
+          class="p-1.5 rounded-md transition-colors hover:opacity-80"
           style="color: var(--m-muted);"
-          title="关闭 (Esc)"
           aria-label="关闭查找"
           onclick={closeFind}
         >
-          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <line x1="18" y1="6" x2="6" y2="18" />
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
@@ -2368,7 +2598,7 @@
   <!-- Progressive Disclosure Apple Notes-style Format Strip (Aa, wraps cleanly when narrow) -->
   {#if note && !isTrash && showFormatBar}
     <div
-      class="px-3.5 py-2 border-b flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-xs"
+      class="px-3.5 py-2 border-b flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-[13px]"
       style="background: var(--m-sidebar); border-color: var(--m-border);"
     >
       <!-- Block Heading / Paragraph Levels -->
@@ -2381,7 +2611,7 @@
         ] as item (item.kind)}
           <button
             type="button"
-            class="px-2 py-1 rounded-md transition-colors"
+            class="px-2.5 py-1 rounded-md transition-colors"
             style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'}; font-weight: {item.kind === 'p' ? '400' : '600'};"
             onmousedown={(e) => e.preventDefault()}
             onclick={() => setActiveBlockType(item.kind)}
@@ -2395,9 +2625,9 @@
       <div class="flex flex-wrap items-center gap-1 pr-2 border-r" style="border-color: var(--m-border);">
         <button
           type="button"
-          class="w-7 h-7 rounded-md font-bold hover:opacity-80"
+          class="w-8 h-8 rounded-md text-sm font-bold hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="加粗 ({MOD_LABEL}B)"
+          aria-label="加粗"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('bold')}
         >
@@ -2405,9 +2635,9 @@
         </button>
         <button
           type="button"
-          class="w-7 h-7 rounded-md italic hover:opacity-80"
+          class="w-8 h-8 rounded-md text-sm italic hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="斜体 ({MOD_LABEL}I)"
+          aria-label="斜体"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('italic')}
         >
@@ -2415,9 +2645,9 @@
         </button>
         <button
           type="button"
-          class="w-7 h-7 rounded-md underline hover:opacity-80"
+          class="w-8 h-8 rounded-md text-sm underline hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="下划线 ({MOD_LABEL}U)"
+          aria-label="下划线"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('underline')}
         >
@@ -2425,9 +2655,9 @@
         </button>
         <button
           type="button"
-          class="w-7 h-7 rounded-md line-through hover:opacity-80"
+          class="w-8 h-8 rounded-md text-sm line-through hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="删除线 ({SHIFT_MOD_LABEL}X)"
+          aria-label="删除线"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('strikeThrough')}
         >
@@ -2435,9 +2665,9 @@
         </button>
         <button
           type="button"
-          class="px-2 h-7 rounded-md font-mono hover:opacity-80"
+          class="px-2.5 h-8 rounded-md text-sm font-mono hover:opacity-80"
           style="background: var(--m-hover); color: var(--m-fg);"
-          title="等宽代码 ({MOD_LABEL}E)"
+          aria-label="等宽代码"
           onmousedown={(e) => e.preventDefault()}
           onclick={() => applyInlineStyle('code')}
         >
@@ -2454,7 +2684,7 @@
         ] as item (item.kind)}
           <button
             type="button"
-            class="px-2 py-1 rounded-md transition-colors"
+            class="px-2.5 py-1 rounded-md transition-colors"
             style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-muted)'};"
             onmousedown={(e) => e.preventDefault()}
             onclick={() => setActiveBlockType(item.kind)}
@@ -2464,9 +2694,8 @@
         {/each}
         <button
           type="button"
-          class="px-2 py-1 rounded-md font-mono transition-colors"
+          class="px-2.5 py-1 rounded-md font-mono transition-colors"
           style="background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-muted)'};"
-          title="代码块（/code 或输入 ``` 后按空格/回车）"
           onmousedown={(e) => e.preventDefault()}
           onclick={toggleActiveCodeBlock}
         >
@@ -2495,6 +2724,7 @@
     onpointerdown={handleScrollerPointerDown}
     onscroll={() => {
       if (slashOpen) closeSlashMenu();
+      if (editorContext) closeEditorContextMenu();
     }}
     onclick={(e) => {
       if (moreMenuOpen) closeMoreMenu();
@@ -2505,31 +2735,33 @@
     }}
   >
     {#if !note}
-      <div class="h-full flex flex-col items-center justify-center text-center py-16">
-        <div
-          class="w-12 h-12 rounded-2xl flex items-center justify-center mb-3"
-          style="background: var(--m-hover); color: var(--m-muted);"
-        >
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-          </svg>
+      {#if !isTrashView}
+        <div class="h-full flex flex-col items-center justify-center text-center py-16">
+          <div
+            class="w-14 h-14 rounded-2xl flex items-center justify-center mb-3"
+            style="background: var(--m-hover); color: var(--m-muted);"
+          >
+            <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+            </svg>
+          </div>
+          <p class="text-base font-medium mb-1">暂无选中的备忘录</p>
+          <p class="text-sm mb-4" style="color: var(--m-muted);">按 {MOD_LABEL}N 或点击下方按钮快速开始记录</p>
+          <button
+            type="button"
+            class="px-4 py-2 rounded-lg text-sm font-medium"
+            style="background: var(--m-accent); color: #ffffff;"
+            onclick={onCreateNote}
+          >
+            新建备忘录
+          </button>
         </div>
-        <p class="text-sm font-medium mb-1">暂无选中的备忘录</p>
-        <p class="text-xs mb-4" style="color: var(--m-muted);">按 Alt+N 或点击下方按钮快速开始记录</p>
-        <button
-          type="button"
-          class="px-3.5 py-1.5 rounded-lg text-xs font-medium"
-          style="background: var(--m-accent); color: #ffffff;"
-          onclick={onCreateNote}
-        >
-          新建备忘录
-        </button>
-      </div>
+      {/if}
     {:else}
       <div class="w-full">
         <!-- Apple Notes Date & Word Count Meta -->
-        <div class="text-xs mb-4 flex items-center justify-between" style="color: var(--m-muted);">
+        <div class="text-[13px] mb-4 flex items-center justify-between" style="color: var(--m-muted);">
           <span>{isTrash ? '已删除 · ' : ''}{formatFullDate(note.updated_at)}</span>
           <span class="tabular-nums opacity-80">{meta?.charCount ?? 0} 字</span>
         </div>
@@ -2574,7 +2806,7 @@
                                 revision={domRevision}
                                 disabled={isTrash}
                                 placeholder=""
-                                className="text-xs leading-relaxed"
+                                className="text-sm leading-relaxed"
                                 onFocus={() => {
                                   selectedRange = null;
                                   activeBlockIdx = idx;
@@ -2597,7 +2829,7 @@
                   >
                     <div class="overflow-hidden">
                       <div
-                        class="px-2.5 py-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+                        class="px-2.5 py-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-[13px]"
                         style="background: var(--m-sidebar); border-color: var(--m-border); color: var(--m-muted);"
                       >
                         <div class="flex items-center gap-1.5">
@@ -2671,7 +2903,7 @@
                     value={block.language}
                     aria-label="代码语言"
                     placeholder="plain text"
-                    class="bg-transparent outline-none font-mono text-[11px] w-28"
+                    class="bg-transparent outline-none font-mono text-xs w-32"
                     style="color: var(--m-muted);"
                     onfocus={() => {
                       selectedRange = null;
@@ -2684,7 +2916,7 @@
                   <div class="flex items-center gap-1.5">
                     <button
                       type="button"
-                      class="px-2 py-0.5 rounded text-[11px] transition-opacity hover:opacity-80"
+                      class="px-2 py-0.5 rounded text-xs transition-opacity hover:opacity-80"
                       style="background: var(--m-hover); color: {copiedCodeBlockId === block.id ? 'var(--m-success)' : 'var(--m-muted)'};"
                       onmousedown={(e) => e.preventDefault()}
                       onclick={() => void copyCodeBlock(block)}
@@ -2694,7 +2926,7 @@
                     {#if !isTrash}
                       <button
                         type="button"
-                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-1.5 py-0.5 rounded text-[11px] transition-opacity"
+                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-1.5 py-0.5 rounded text-xs transition-opacity"
                         style="color: var(--m-danger);"
                         onmousedown={(e) => e.preventDefault()}
                         onclick={() => deleteBlock(idx)}
@@ -2749,14 +2981,14 @@
                       />
                     </button>
                   {:else}
-                    <div class="py-10 text-center text-xs" style="color: var(--m-muted);">正在加载本地图片...</div>
+                    <div class="py-10 text-center text-sm" style="color: var(--m-muted);">正在加载本地图片...</div>
                   {/if}
 
                   {#if !isTrash}
                     <div class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity flex items-center gap-1">
                       <button
                         type="button"
-                        class="px-2 py-1 rounded-md text-xs font-medium shadow-sm"
+                        class="px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
                         style="background: var(--m-card); color: var(--m-fg);"
                         onclick={() => cycleImageSize(idx)}
                       >
@@ -2764,7 +2996,7 @@
                       </button>
                       <button
                         type="button"
-                        class="px-2 py-1 rounded-md text-xs font-medium shadow-sm"
+                        class="px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
                         style="background: var(--m-card); color: var(--m-danger);"
                         onclick={() => deleteBlock(idx)}
                       >
@@ -2784,7 +3016,7 @@
                   onclick={() => toggleTodoChecked(idx)}
                 >
                   {#if block.checked}
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                    <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="20 6 9 17 4 12" />
                     </svg>
                   {/if}
@@ -2815,7 +3047,7 @@
               </div>
             {:else if block.type === 'bullet'}
               <div class="flex items-start gap-2.5 py-0.5 pl-1">
-                <span class="mt-2 w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--m-muted);"></span>
+                <span class="mt-2.5 w-2 h-2 rounded-full shrink-0" style="background: var(--m-muted);"></span>
                 <div class="flex-1 min-w-0">
                   <RichBlock
                     bind:this={blockRefs[block.id]}
@@ -2842,7 +3074,7 @@
               </div>
             {:else if block.type === 'numbered'}
               <div class="flex items-start gap-2 py-0.5 pl-1">
-                <span class="text-xs tabular-nums pt-1 shrink-0 min-w-[18px]" style="color: var(--m-muted);">
+                <span class="text-sm tabular-nums pt-0.5 shrink-0 min-w-[20px]" style="color: var(--m-muted);">
                   {getNumberedOrder(idx)}.
                 </span>
                 <div class="flex-1 min-w-0">
@@ -2902,17 +3134,17 @@
         <!-- Auto-detected URLs bar -->
         {#if meta && meta.urls.length > 0}
           <div class="mt-7 pt-4 border-t" style="border-color: var(--m-border);">
-            <div class="text-xs mb-2" style="color: var(--m-muted);">识别到的链接</div>
+            <div class="text-[13px] mb-2" style="color: var(--m-muted);">识别到的链接</div>
             <div class="flex flex-wrap gap-2">
               {#each meta.urls as url (url)}
                 <a
                   href={url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs transition-opacity hover:opacity-80 max-w-full"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[13px] transition-opacity hover:opacity-80 max-w-full"
                   style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-accent);"
                 >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="shrink-0">
+                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="shrink-0">
                     <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
                     <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
                   </svg>
@@ -2954,7 +3186,7 @@
   <!-- Mobile Bottom Quick-Format Accessory Bar (Tracks Soft Keyboard & Safe Area) -->
   {#if note && !isTrash}
     <div
-      class="min-[560px]:hidden shrink-0 border-t px-2 py-1.5 flex items-center justify-around gap-1 text-xs"
+      class="min-[560px]:hidden shrink-0 border-t px-2 py-1.5 flex items-center justify-around gap-1 text-sm"
       style="background: var(--m-sidebar); border-color: var(--m-border); margin-bottom: var(--kb-offset);"
     >
       <button
@@ -2976,7 +3208,7 @@
         onmousedown={(e) => e.preventDefault()}
         onclick={() => setActiveBlockType('todo')}
       >
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
           <circle cx="12" cy="12" r="9" />
           <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
         </svg>
@@ -3001,7 +3233,7 @@
         onmousedown={(e) => e.preventDefault()}
         onclick={() => insertTable(3, 3)}
       >
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
           <rect x="3" y="4" width="18" height="16" rx="2" />
           <line x1="3" y1="10" x2="21" y2="10" />
           <line x1="3" y1="15" x2="21" y2="15" />
@@ -3017,7 +3249,7 @@
         aria-label="插入图片"
         onclick={() => fileInputEl?.click()}
       >
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
           <rect x="3" y="3" width="18" height="18" rx="2" />
           <circle cx="8.5" cy="8.5" r="1.5" />
           <polyline points="21 15 16 10 5 21" />
@@ -3033,7 +3265,7 @@
         onmousedown={(e) => e.preventDefault()}
         onclick={undo}
       >
-        <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+        <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
           <polyline points="9 14 4 9 9 4" />
           <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
         </svg>
@@ -3068,8 +3300,10 @@
     bind:this={lightboxDialogEl}
     closedby="any"
     aria-label="图片放大预览"
-    class="m-auto rounded-2xl shadow-2xl"
+    class="lightbox-dialog m-auto rounded-2xl shadow-2xl"
+    onclose={() => closeEditorContextMenu()}
     onpointerdown={(e) => {
+      if (lightboxContextMenuEl?.contains(e.target as Node)) return;
       if (!('closedBy' in HTMLDialogElement.prototype) && lightboxDialogEl) {
         const r = lightboxDialogEl.getBoundingClientRect();
         lightboxPressedOutside =
@@ -3077,6 +3311,10 @@
       }
     }}
     onpointerup={(e) => {
+      if (lightboxContextMenuEl?.contains(e.target as Node)) {
+        lightboxPressedOutside = false;
+        return;
+      }
       if (!('closedBy' in HTMLDialogElement.prototype) && lightboxDialogEl && lightboxPressedOutside) {
         const r = lightboxDialogEl.getBoundingClientRect();
         const out = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -3085,18 +3323,125 @@
       lightboxPressedOutside = false;
     }}
   >
-    <div class="rounded-2xl border overflow-hidden" style="background: var(--m-card); border-color: var(--m-border);">
-      <div class="px-4 py-2.5 border-b flex items-center justify-between text-xs" style="border-color: var(--m-border);">
+    <div
+      class="flex flex-col max-w-[calc(100vw-32px)] max-h-[calc(100dvh-32px)] rounded-2xl border overflow-hidden"
+      style="background: var(--m-card); border-color: var(--m-border);"
+    >
+      <div class="px-4 py-2.5 border-b flex items-center justify-between gap-3 text-sm shrink-0" style="border-color: var(--m-border);">
         <span class="truncate font-medium">{lightboxAlt}</span>
-        <form method="dialog">
-          <button type="submit" class="px-2 py-0.5 rounded" style="background: var(--m-hover); color: var(--m-muted);">
+        <form method="dialog" class="shrink-0">
+          <button type="submit" class="px-2.5 py-0.5 rounded" style="background: var(--m-hover); color: var(--m-muted);">
             关闭
           </button>
         </form>
       </div>
       {#if lightboxSrc}
-        <img src={lightboxSrc} alt={lightboxAlt} class="block max-w-[88vw] max-h-[75vh] object-contain" />
+        <div class="flex-1 min-h-0 flex items-center justify-center p-2 overflow-hidden">
+          <img
+            src={lightboxSrc}
+            alt={lightboxAlt}
+            class="block max-w-[calc(100vw-48px)] max-h-[calc(100dvh-96px)] w-auto h-auto object-contain rounded-lg"
+          />
+        </div>
       {/if}
     </div>
+    {#if editorContext?.kind === 'image' && editorContext.inLightbox}
+      <div
+        bind:this={lightboxContextMenuEl}
+        data-keep-draft="true"
+        class="fixed z-20 rounded-xl border shadow-xl overflow-hidden"
+        style="
+          left: {editorContextLeft}px;
+          top: {editorContextTop}px;
+          background: var(--m-card);
+          border-color: var(--m-border);
+        "
+      >
+        <div class="w-32 p-1.5 space-y-0.5 text-sm">
+          <button
+            type="button"
+            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            style="color: var(--m-fg);"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => {
+              const target = editorContext;
+              closeEditorContextMenu();
+              if (target && target.kind === 'image') {
+                void copyImageToClipboard(target.src, target.imgEl);
+              }
+            }}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>复制图片</span>
+          </button>
+        </div>
+      </div>
+    {/if}
   </dialog>
+
+  <!-- Editor Right-Click Context Menu Popover (Copy Image / Copy Selected Text) -->
+  <div
+    bind:this={editorContextPopoverEl}
+    data-keep-draft="true"
+    popover="manual"
+    class="editor-context-popover rounded-xl border shadow-xl overflow-hidden"
+    class:editor-context-popover-open={Boolean(editorContext && !(editorContext.kind === 'image' && editorContext.inLightbox))}
+    style="
+      --sf-left: {editorContextLeft}px;
+      --sf-top: {editorContextTop}px;
+      background: var(--m-card);
+      border-color: var(--m-border);
+    "
+  >
+    {#if editorContext && !(editorContext.kind === 'image' && editorContext.inLightbox)}
+      <div class="w-32 p-1.5 space-y-0.5 text-sm">
+        {#if editorContext.kind === 'image'}
+          <button
+            type="button"
+            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            style="color: var(--m-fg);"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => {
+              const target = editorContext;
+              closeEditorContextMenu();
+              if (target && target.kind === 'image') {
+                void copyImageToClipboard(target.src, target.imgEl);
+              }
+            }}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>复制图片</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            style="color: var(--m-fg);"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => {
+              const target = editorContext;
+              closeEditorContextMenu();
+              if (target && target.kind === 'text') {
+                void writeClipboardText(target.text).then((ok) => {
+                  onNotify(ok ? '已复制' : '复制失败，请重试');
+                });
+              }
+            }}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>复制</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </div>
 </section>

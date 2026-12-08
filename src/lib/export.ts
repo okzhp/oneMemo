@@ -1,3 +1,4 @@
+import { memoApi } from './api';
 import { extractNoteMeta } from './editor/markdown';
 import type { BackupBundle, Note } from './types';
 
@@ -22,15 +23,24 @@ function triggerBlobDownload(filename: string, content: string, mimeType: string
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** 导出单条备忘录为 Markdown (.md) */
-export function downloadNoteAsMarkdown(note: Note): void {
-  const meta = extractNoteMeta(note.content);
-  const filename = `${sanitizeFilename(meta.title)}.md`;
-  triggerBlobDownload(filename, note.content, 'text/markdown;charset=utf-8');
+async function exportTextFile(filename: string, content: string, mimeType: string): Promise<string> {
+  if (memoApi.isNative()) {
+    const savedPath = await memoApi.saveExportFile(filename, content);
+    if (savedPath) return savedPath;
+  }
+  triggerBlobDownload(filename, content, mimeType);
+  return `浏览器下载目录/${filename}`;
 }
 
-/** 导出单条备忘录为纯文本 (.txt) */
-export function downloadNoteAsText(note: Note): void {
+/** 导出单条备忘录为 Markdown (.md)，返回实际保存路径 */
+export async function downloadNoteAsMarkdown(note: Note): Promise<string> {
+  const meta = extractNoteMeta(note.content);
+  const filename = `${sanitizeFilename(meta.title)}.md`;
+  return exportTextFile(filename, note.content, 'text/markdown;charset=utf-8');
+}
+
+/** 导出单条备忘录为纯文本 (.txt)，返回实际保存路径 */
+export async function downloadNoteAsText(note: Note): Promise<string> {
   const meta = extractNoteMeta(note.content);
   const lines = note.content.replace(/\r\n/g, '\n').split('\n');
   const out: string[] = [];
@@ -64,14 +74,18 @@ export function downloadNoteAsText(note: Note): void {
   }
 
   const filename = `${sanitizeFilename(meta.title)}.txt`;
-  triggerBlobDownload(filename, out.join('\n'), 'text/plain;charset=utf-8');
+  return exportTextFile(filename, out.join('\n'), 'text/plain;charset=utf-8');
 }
 
-/** 导出全库 JSON 备份包 */
-export function downloadBackupBundle(bundle: BackupBundle): void {
+/** 导出全库 JSON 备份包，返回实际保存路径 */
+export async function downloadBackupBundle(bundle: BackupBundle): Promise<string> {
   const dateStr = new Date(bundle.exported_at).toISOString().slice(0, 10);
   const filename = `oneMemo-backup-${dateStr}.json`;
-  triggerBlobDownload(filename, JSON.stringify(bundle, null, 2), 'application/json;charset=utf-8');
+  return exportTextFile(
+    filename,
+    JSON.stringify(bundle, null, 2),
+    'application/json;charset=utf-8'
+  );
 }
 
 /** 解析并校验用户选择的 JSON 备份文件 */

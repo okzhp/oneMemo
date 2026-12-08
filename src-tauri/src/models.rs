@@ -17,6 +17,8 @@ pub struct Note {
 pub struct Folder {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
     pub sort_order: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,

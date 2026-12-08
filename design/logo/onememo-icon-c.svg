@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>oneMemo - 方案 C：o + 对勾 极简符号</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFBF5"/>
+      <stop offset="1" stop-color="#FCEFDC"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 暖白底板 -->
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+
+  <!-- "o"：取自 one 的首字母，也像一个待办圆圈 -->
+  <circle cx="490" cy="540" r="232" fill="none" stroke="#E78B08" stroke-width="88"/>
+
+  <!-- 对勾冲出圆环：先用底色描一圈形成镂空间隙，再画主色对勾 -->
+  <path d="M376 540L476 640L770 318" fill="none" stroke="#FDF5E9" stroke-width="160" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M376 540L476 640L770 318" fill="none" stroke="#E78B08" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

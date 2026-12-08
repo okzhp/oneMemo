@@ -30,7 +30,7 @@
   const colIndices = Array.from({ length: GRID_COLS }, (_, i) => i + 1);
 </script>
 
-<div class="p-2.5 w-[228px] select-none">
+<div class="p-3 w-[244px] select-none">
   <div class="flex items-center justify-between gap-2 mb-2">
     <div class="flex items-center gap-1 min-w-0">
       {#if showBack && onBack}
@@ -38,20 +38,19 @@
           type="button"
           class="p-0.5 rounded-md transition-colors hover:opacity-80"
           style="color: var(--m-muted);"
-          title="返回格式列表 (Esc)"
           aria-label="返回格式列表"
           onmousedown={(e) => e.preventDefault()}
           onclick={onBack}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="15 18 9 12 15 6" />
           </svg>
         </button>
       {/if}
-      <span class="text-xs font-medium truncate" style="color: var(--m-fg);">选择表格尺寸</span>
+      <span class="text-sm font-medium truncate" style="color: var(--m-fg);">选择表格尺寸</span>
     </div>
     <span
-      class="text-xs font-semibold tabular-nums px-1.5 py-0.5 rounded-md shrink-0"
+      class="text-[13px] font-semibold tabular-nums px-1.5 py-0.5 rounded-md shrink-0"
       style="background: var(--m-accent-soft); color: var(--m-accent);"
     >
       {rows} × {cols}
@@ -96,7 +95,7 @@
         {@const isMatch = rows === preset.rows && cols === preset.cols}
         <button
           type="button"
-          class="px-1.5 py-0.5 rounded text-[11px] tabular-nums transition-colors"
+          class="px-2 py-0.5 rounded text-xs tabular-nums transition-colors"
           style="background: {isMatch ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {isMatch ? 'var(--m-accent)' : 'var(--m-muted)'};"
           onmousedown={(e) => e.preventDefault()}
           onpointerenter={() => onHoverChange?.(preset.rows, preset.cols)}
@@ -109,10 +108,10 @@
   </div>
 
   <div class="mt-2 pt-2 border-t flex items-center justify-between gap-2" style="border-color: var(--m-border);">
-    <span class="text-[11px]" style="color: var(--m-muted);">方向键微调 · ↵ 确认</span>
+    <span class="text-xs" style="color: var(--m-muted);">方向键微调 · ↵ 确认</span>
     <button
       type="button"
-      class="px-2 py-0.5 rounded-md text-xs font-medium transition-opacity hover:opacity-90 shrink-0"
+      class="px-2.5 py-0.5 rounded-md text-[13px] font-medium transition-opacity hover:opacity-90 shrink-0"
       style="background: var(--m-accent); color: #ffffff;"
       onmousedown={(e) => e.preventDefault()}
       onclick={() => onSelect(rows, cols)}

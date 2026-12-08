@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>oneMemo Logo Preview</title>
+<style>
+  body { margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  h2 { margin: 0; padding: 32px 48px 0; font-size: 18px; font-weight: 600; }
+  section { display: flex; gap: 36px; align-items: center; padding: 24px 48px 40px; flex-wrap: wrap; }
+  .light { background: #F7F5F2; color: #1F1F1F; }
+  .dark { background: #161616; color: #eee; }
+  img.s256 { width: 256px; } img.s128 { width: 128px; } img.s64 { width: 64px; } img.s32 { width: 32px; } img.s16 { width: 16px; }
+  .word { font-size: 52px; font-weight: 700; letter-spacing: -1px; display: flex; align-items: center; gap: 18px; }
+  .word img { width: 88px; }
+  .one { color: #E78B08; }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    const opts = [
+      ["方案 A：清单便签", "onememo-icon.svg"],
+      ["方案 B：数字 1 便签", "onememo-icon-b.svg"],
+      ["方案 C：o + 对勾 极简符号", "onememo-icon-c.svg"],
+    ];
+    const sizes = ["s256", "s128", "s64", "s32", "s16"];
+    document.getElementById("root").innerHTML = opts.map(([name, src]) =>
+      ["light", "dark"].map(theme => `
+        <div class="${theme}">
+          <h2>${name} · ${theme === "light" ? "浅色" : "深色"}背景</h2>
+          <section>
+            ${sizes.map(s => `<img class="${s}" src="${src}">`).join("")}
+            <div class="word"><img src="${src}"><span><span class="one">one</span>Memo</span></div>
+          </section>
+        </div>`).join("")
+    ).join("");
+  </script>
+</body>
+</html>

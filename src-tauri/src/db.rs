@@ -79,6 +79,7 @@ impl Database {
                 CREATE TABLE IF NOT EXISTS folders (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    color TEXT,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL,
                     deleted_at INTEGER
@@ -120,6 +121,28 @@ impl Database {
                 ",
             )
             .map_err(|e| format!("failed to run database migrations: {e}"))?;
+
+        // 兼容旧版数据库：自动补充 folders.color 列
+        self.ensure_folder_color_column()?;
+        Ok(())
+    }
+
+    fn ensure_folder_color_column(&self) -> Result<(), String> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(folders)")
+            .map_err(|e| format!("failed to inspect folders table: {e}"))?;
+        let has_color = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to read folders columns: {e}"))?
+            .filter_map(Result::ok)
+            .any(|col| col == "color");
+
+        if !has_color {
+            self.conn
+                .execute("ALTER TABLE folders ADD COLUMN color TEXT", [])
+                .map_err(|e| format!("failed to add color column to folders: {e}"))?;
+        }
         Ok(())
     }
 
@@ -163,18 +186,18 @@ impl Database {
         let f_work = Uuid::new_v4().to_string();
         let f_todo = Uuid::new_v4().to_string();
 
-        for (idx, (id, name)) in [
-            (&f_personal, "个人随记"),
-            (&f_work, "工作灵感"),
-            (&f_todo, "日常清单"),
+        for (idx, (id, name, color)) in [
+            (&f_personal, "个人随记", "#f59e0b"),
+            (&f_work, "工作灵感", "#3b82f6"),
+            (&f_todo, "日常清单", "#10b981"),
         ]
         .iter()
         .enumerate()
         {
             self.conn
                 .execute(
-                    "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, NULL)",
-                    params![id, name, (idx as i64) + 1, ts],
+                    "INSERT INTO folders (id, name, color, sort_order, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    params![id, name, color, (idx as i64) + 1, ts],
                 )
                 .map_err(|e| format!("failed to seed folder: {e}"))?;
         }
@@ -194,8 +217,8 @@ impl Database {
 ## 全部快捷键一览
 | 操作 | 快捷键 | 说明 |
 | --- | --- | --- |
-| 新建备忘录 | ⌘/Ctrl + N 或 Alt + N | 立即新建并聚焦标题（空内容点击别处自动移除） |
-| 全局搜索备忘录 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |
+| 新建备忘录 | ⌘/Ctrl + N | 立即新建并聚焦标题（空内容点击别处自动移除） |
+| 全局搜索 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |
 | 当前备忘录内查找 | ⌘/Ctrl + F | 在当前备忘录中高亮查找并上下切换匹配项 |
 | 置顶切换 | ⌘/Ctrl + P | 将重要备忘录固定在列表顶部 |
 | 全选整篇备忘录 | ⌘/Ctrl + A | 跨段落全选全文，支持复制、剪切、删除与粘贴替换 |
@@ -311,7 +334,7 @@ impl Database {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, sort_order, updated_at, deleted_at
+                "SELECT id, name, color, sort_order, updated_at, deleted_at
                  FROM folders
                  WHERE deleted_at IS NULL
                  ORDER BY sort_order ASC, updated_at ASC",
@@ -319,22 +342,14 @@ impl Database {
             .map_err(|e| format!("failed to prepare list_folders: {e}"))?;
 
         let rows = stmt
-            .query_map([], |row| {
-                Ok(Folder {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    sort_order: row.get(2)?,
-                    updated_at: row.get(3)?,
-                    deleted_at: row.get(4)?,
-                })
-            })
+            .query_map([], map_folder_row)
             .map_err(|e| format!("failed to query folders: {e}"))?;
 
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to collect folders: {e}"))
     }
 
-    pub fn create_folder(&self, name: &str) -> Result<Folder, String> {
+    pub fn create_folder(&self, name: &str, color: Option<&str>) -> Result<Folder, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("文件夹名称不能为空".to_string());
@@ -361,9 +376,12 @@ impl Database {
             )
             .map_err(|e| format!("failed to query folder sort order: {e}"))?;
 
+        let normalized_color = normalize_folder_color(color);
+
         let folder = Folder {
             id: Uuid::new_v4().to_string(),
             name: trimmed.to_string(),
+            color: normalized_color,
             sort_order: max_order + 1,
             updated_at: now_ms(),
             deleted_at: None,
@@ -371,9 +389,15 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, NULL)",
-                params![folder.id, folder.name, folder.sort_order, folder.updated_at],
+                "INSERT INTO folders (id, name, color, sort_order, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![
+                    folder.id,
+                    folder.name,
+                    folder.color,
+                    folder.sort_order,
+                    folder.updated_at
+                ],
             )
             .map_err(|e| format!("failed to insert folder: {e}"))?;
 
@@ -412,28 +436,43 @@ impl Database {
 
         self.conn
             .query_row(
-                "SELECT id, name, sort_order, updated_at, deleted_at FROM folders WHERE id = ?1",
+                "SELECT id, name, color, sort_order, updated_at, deleted_at FROM folders WHERE id = ?1",
                 params![id],
-                |row| {
-                    Ok(Folder {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        sort_order: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        deleted_at: row.get(4)?,
-                    })
-                },
+                map_folder_row,
             )
             .map_err(|e| format!("failed to load renamed folder: {e}"))
     }
 
+    pub fn update_folder_color(&self, id: &str, color: Option<&str>) -> Result<Folder, String> {
+        let normalized_color = normalize_folder_color(color);
+        let ts = now_ms();
+        let affected = self
+            .conn
+            .execute(
+                "UPDATE folders SET color = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                params![normalized_color, ts, id],
+            )
+            .map_err(|e| format!("failed to update folder color: {e}"))?;
+        if affected == 0 {
+            return Err("未找到指定文件夹".to_string());
+        }
+
+        self.conn
+            .query_row(
+                "SELECT id, name, color, sort_order, updated_at, deleted_at FROM folders WHERE id = ?1",
+                params![id],
+                map_folder_row,
+            )
+            .map_err(|e| format!("failed to load updated folder: {e}"))
+    }
+
     pub fn delete_folder(&self, id: &str) -> Result<(), String> {
         let ts = now_ms();
-        // 文件夹内备忘录解除归属（保留在全部备忘录中，避免误删用户内容）
+        // 文件夹内备忘录解除归属（保留在全部备忘录中，且不修改备忘录最近更新时间）
         self.conn
             .execute(
-                "UPDATE notes SET folder_id = NULL, version = version + 1, updated_at = ?1 WHERE folder_id = ?2",
-                params![ts, id],
+                "UPDATE notes SET folder_id = NULL, version = version + 1 WHERE folder_id = ?1",
+                params![id],
             )
             .map_err(|e| format!("failed to detach notes from folder: {e}"))?;
 
@@ -602,14 +641,14 @@ impl Database {
     }
 
     pub fn move_note_folder(&self, id: &str, folder_id: Option<&str>) -> Result<Note, String> {
-        let ts = now_ms();
+        // 调整所属分类不修改备忘录的最近更新时间（与置顶切换保持一致）
         let affected = self
             .conn
             .execute(
                 "UPDATE notes
-                 SET folder_id = ?1, version = version + 1, updated_at = ?2
-                 WHERE id = ?3 AND deleted_at IS NULL",
-                params![folder_id, ts, id],
+                 SET folder_id = ?1, version = version + 1
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![folder_id, id],
             )
             .map_err(|e| format!("failed to move note folder: {e}"))?;
 
@@ -683,6 +722,58 @@ impl Database {
             .execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])
             .map_err(|e| format!("failed to empty trash: {e}"))?;
         Ok(affected)
+    }
+
+    /// 批量软删除（移入最近删除废纸篓）
+    pub fn batch_soft_delete_notes(&self, ids: &[String]) -> Result<usize, String> {
+        let ts = now_ms();
+        let mut total = 0usize;
+        for id in ids {
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes
+                     SET deleted_at = ?1, is_pinned = 0, version = version + 1, updated_at = ?1
+                     WHERE id = ?2 AND deleted_at IS NULL",
+                    params![ts, id],
+                )
+                .map_err(|e| format!("failed to batch soft-delete note: {e}"))?;
+            total += affected;
+        }
+        Ok(total)
+    }
+
+    /// 批量恢复废纸篓备忘录
+    pub fn batch_restore_notes(&self, ids: &[String]) -> Result<usize, String> {
+        let ts = now_ms();
+        let mut total = 0usize;
+        for id in ids {
+            let affected = self
+                .conn
+                .execute(
+                    "UPDATE notes
+                     SET deleted_at = NULL, version = version + 1, updated_at = ?1
+                     WHERE id = ?2 AND deleted_at IS NOT NULL",
+                    params![ts, id],
+                )
+                .map_err(|e| format!("failed to batch restore note: {e}"))?;
+            total += affected;
+        }
+        Ok(total)
+    }
+
+    /// 批量彻底删除备忘录（同步清理 FTS5 索引及级联删除附件）
+    pub fn batch_purge_notes(&self, ids: &[String]) -> Result<usize, String> {
+        let mut total = 0usize;
+        for id in ids {
+            self.delete_fts(id)?;
+            let affected = self
+                .conn
+                .execute("DELETE FROM notes WHERE id = ?1", params![id])
+                .map_err(|e| format!("failed to batch purge note: {e}"))?;
+            total += affected;
+        }
+        Ok(total)
     }
 
     // ---------------- Attachments (Local Images) ----------------
@@ -795,13 +886,15 @@ impl Database {
         let mut attachments_imported = 0usize;
 
         for folder in &bundle.folders {
+            let normalized_color = normalize_folder_color(folder.color.as_deref());
             let affected = self
                 .conn
                 .execute(
-                    "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
+                    "INSERT INTO folders (id, name, color, sort_order, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(id) DO UPDATE SET
                        name = excluded.name,
+                       color = COALESCE(excluded.color, folders.color),
                        sort_order = excluded.sort_order,
                        updated_at = excluded.updated_at,
                        deleted_at = excluded.deleted_at
@@ -809,6 +902,7 @@ impl Database {
                     params![
                         folder.id,
                         folder.name,
+                        normalized_color,
                         folder.sort_order,
                         folder.updated_at,
                         folder.deleted_at
@@ -881,6 +975,29 @@ impl Database {
     }
 }
 
+fn map_folder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Folder> {
+    Ok(Folder {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        color: row.get(2)?,
+        sort_order: row.get(3)?,
+        updated_at: row.get(4)?,
+        deleted_at: row.get(5)?,
+    })
+}
+
+fn normalize_folder_color(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     Ok(Note {
         id: row.get(0)?,
@@ -949,6 +1066,13 @@ mod tests {
         assert_eq!(pinned.version, 3);
         assert_eq!(pinned.updated_at, updated.updated_at);
 
+        let moved = db
+            .move_note_folder(&created.id, Some(&folders[1].id))
+            .expect("move note folder");
+        assert_eq!(moved.folder_id.as_deref(), Some(folders[1].id.as_str()));
+        assert_eq!(moved.version, 4);
+        assert_eq!(moved.updated_at, updated.updated_at);
+
         let search_res = db
             .list_notes(&NoteQuery {
                 search: Some("已完成待办".to_string()),
@@ -1010,17 +1134,25 @@ mod tests {
     #[test]
     fn test_folder_unique_and_no_reseed() {
         let db = Database::open_in_memory().expect("open db");
-        let f1 = db.create_folder("灵感库").expect("create folder");
-        assert!(db.create_folder(" 灵感库 ").is_err());
+        let f1 = db.create_folder("灵感库", Some("#3b82f6")).expect("create folder");
+        assert_eq!(f1.color.as_deref(), Some("#3b82f6"));
+        assert!(db.create_folder(" 灵感库 ", None).is_err());
 
-        let f2 = db.create_folder("项目").expect("create second folder");
+        let f2 = db.create_folder("项目", None).expect("create second folder");
+        assert_eq!(f2.color, None);
+        let recolored = db
+            .update_folder_color(&f2.id, Some("#10B981"))
+            .expect("update folder color");
+        assert_eq!(recolored.color.as_deref(), Some("#10b981"));
+
         assert!(db.rename_folder(&f2.id, "灵感库").is_err());
         let renamed = db.rename_folder(&f2.id, "项目归档").expect("rename folder");
         assert_eq!(renamed.name, "项目归档");
+        assert_eq!(renamed.color.as_deref(), Some("#10b981"));
 
         // 删除后可重新创建同名文件夹
         db.delete_folder(&f1.id).expect("delete folder");
-        assert!(db.create_folder("灵感库").is_ok());
+        assert!(db.create_folder("灵感库", Some("#f59e0b")).is_ok());
 
         // 清空全部数据后再次触发 seed_if_empty 不应重新注入示例数据
         db.conn.execute("DELETE FROM notes", []).expect("clear notes");
@@ -1031,9 +1163,53 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_delete_restore_and_purge() {
+        let db = Database::open_in_memory().expect("open db");
+        let n1 = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 批量测试 1".to_string()),
+                is_pinned: Some(true),
+            })
+            .expect("create n1");
+        let n2 = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 批量测试 2".to_string()),
+                is_pinned: Some(false),
+            })
+            .expect("create n2");
+
+        let ids = vec![n1.id.clone(), n2.id.clone()];
+        assert_eq!(db.batch_soft_delete_notes(&ids).expect("batch soft delete"), 2);
+        let trash = db
+            .list_notes(&NoteQuery {
+                trashed: Some(true),
+                ..Default::default()
+            })
+            .expect("trash");
+        assert_eq!(trash.len(), 2);
+
+        assert_eq!(db.batch_restore_notes(&ids).expect("batch restore"), 2);
+        let trash_after_restore = db
+            .list_notes(&NoteQuery {
+                trashed: Some(true),
+                ..Default::default()
+            })
+            .expect("trash after restore");
+        assert!(trash_after_restore.is_empty());
+
+        assert_eq!(db.batch_purge_notes(&ids).expect("batch purge"), 2);
+        assert!(db.get_note(&n1.id).expect("get n1").is_none());
+        assert!(db.get_note(&n2.id).expect("get n2").is_none());
+    }
+
+    #[test]
     fn test_backup_export_and_import() {
         let src_db = Database::open_in_memory().expect("open src db");
-        let custom_folder = src_db.create_folder("旅行计划").expect("create folder");
+        let custom_folder = src_db
+            .create_folder("旅行计划", Some("#8b5cf6"))
+            .expect("create folder");
         let custom_note = src_db
             .create_note(&CreateNoteInput {
                 folder_id: Some(custom_folder.id.clone()),

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { escapeHtml, extractNoteMeta } from '../editor/markdown';
-  import { MOD_LABEL } from '../platform';
   import type { Folder, NavView, Note } from '../types';
 
   interface Props {
@@ -16,6 +15,9 @@
     onSoftDelete: (id: string) => void;
     onRestore: (id: string) => void;
     onPurge: (id: string) => void;
+    onBatchSoftDelete: (ids: string[]) => void;
+    onBatchRestore: (ids: string[]) => void;
+    onBatchPurge: (ids: string[]) => void;
     onEmptyTrash: () => void;
     onToggleSidebar: () => void;
   }
@@ -33,12 +35,14 @@
     onSoftDelete,
     onRestore,
     onPurge,
+    onBatchSoftDelete,
+    onBatchRestore,
+    onBatchPurge,
     onEmptyTrash,
     onToggleSidebar,
   }: Props = $props();
 
   const PINNED_OPEN_KEY = 'onememo_pinned_open_v1';
-  const REGULAR_OPEN_KEY = 'onememo_regular_open_v1';
 
   function loadGroupOpen(key: string): boolean {
     try {
@@ -52,7 +56,12 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchExpanded = $state(false);
   let pinnedOpen = $state(loadGroupOpen(PINNED_OPEN_KEY));
-  let regularOpen = $state(loadGroupOpen(REGULAR_OPEN_KEY));
+
+  // Batch multi-select state
+  let batchMode = $state(false);
+  let selectedIds = $state<string[]>([]);
+  let lastBatchClickedId: string | null = null;
+  let prevNavForBatch: NavView | null = null;
 
   // Note card right-click context menu popover state
   let contextNote = $state<Note | null>(null);
@@ -66,10 +75,11 @@
   function openNoteContextMenu(note: Note, e: MouseEvent): void {
     e.preventDefault();
     e.stopPropagation();
+    if (batchMode) return;
     window.getSelection()?.removeAllRanges();
 
-    const menuWidth = 148;
-    const menuHeight = 88;
+    const menuWidth = 164;
+    const menuHeight = 132;
     const margin = 8;
 
     let left = e.clientX;
@@ -134,6 +144,7 @@
   });
 
   export function focusSearch(): void {
+    if (batchMode) exitBatchMode();
     searchExpanded = true;
     requestAnimationFrame(() => {
       searchInputEl?.focus();
@@ -141,12 +152,63 @@
     });
   }
 
+  export function exitBatchMode(): void {
+    batchMode = false;
+    selectedIds = [];
+    lastBatchClickedId = null;
+  }
+
   export function dismissOverlays(): boolean {
     if (contextNote) {
       closeNoteContextMenu();
       return true;
     }
+    if (batchMode) {
+      exitBatchMode();
+      return true;
+    }
     return false;
+  }
+
+  function enterBatchMode(initialId?: string): void {
+    closeNoteContextMenu();
+    closeSearch(false);
+    batchMode = true;
+    selectedIds = initialId ? [initialId] : [];
+    lastBatchClickedId = initialId ?? null;
+  }
+
+  function toggleSelectNote(id: string, shiftKey = false): void {
+    const orderedIds = [...pinnedNotes, ...regularNotes].map((n) => n.id);
+    if (shiftKey && lastBatchClickedId && lastBatchClickedId !== id) {
+      const fromIdx = orderedIds.indexOf(lastBatchClickedId);
+      const toIdx = orderedIds.indexOf(id);
+      if (fromIdx !== -1 && toIdx !== -1) {
+        const [start, end] = fromIdx < toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
+        const nextSet = new Set(selectedIds);
+        for (let i = start; i <= end; i += 1) {
+          nextSet.add(orderedIds[i]);
+        }
+        selectedIds = Array.from(nextSet);
+        lastBatchClickedId = id;
+        return;
+      }
+    }
+
+    if (selectedIdSet.has(id)) {
+      selectedIds = selectedIds.filter((x) => x !== id);
+    } else {
+      selectedIds = [...selectedIds, id];
+    }
+    lastBatchClickedId = id;
+  }
+
+  function toggleSelectAll(): void {
+    if (allSelected) {
+      selectedIds = [];
+    } else {
+      selectedIds = [...pinnedNotes, ...regularNotes].map((n) => n.id);
+    }
   }
 
   export function closeSearchIfOpen(): boolean {
@@ -184,19 +246,50 @@
     isTrash || activeNav === 'pinned' ? sortedNotes : sortedNotes.filter((n) => !n.is_pinned)
   );
 
+  const selectedIdSet = $derived(new Set(selectedIds));
+  const selectedCount = $derived(selectedIds.length);
+  const totalDisplayedCount = $derived(pinnedNotes.length + regularNotes.length);
+  const allSelected = $derived(totalDisplayedCount > 0 && selectedCount === totalDisplayedCount);
+
+  $effect(() => {
+    const nav = activeNav;
+    if (prevNavForBatch !== null && prevNavForBatch !== nav && batchMode) {
+      exitBatchMode();
+    }
+    prevNavForBatch = nav;
+  });
+
+  $effect(() => {
+    if (!batchMode) return;
+    const validIds = new Set(notes.map((n) => n.id));
+    if (validIds.size === 0) {
+      exitBatchMode();
+      return;
+    }
+    const pruned = selectedIds.filter((id) => validIds.has(id));
+    if (pruned.length !== selectedIds.length) {
+      selectedIds = pruned;
+    }
+  });
+
+  $effect(() => {
+    if (!batchMode) return;
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        e.preventDefault();
+        exitBatchMode();
+      }
+    };
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
+  });
+
   function togglePinnedOpen(): void {
     pinnedOpen = !pinnedOpen;
     try {
       localStorage.setItem(PINNED_OPEN_KEY, pinnedOpen ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
-  }
-
-  function toggleRegularOpen(): void {
-    regularOpen = !regularOpen;
-    try {
-      localStorage.setItem(REGULAR_OPEN_KEY, regularOpen ? '1' : '0');
     } catch {
       // ignore storage errors
     }
@@ -227,9 +320,9 @@
     return safe.replace(new RegExp(`(${escaped})`, 'gi'), '<mark class="search-hl">$1</mark>');
   }
 
-  function getFolderName(folderId: string | null): string {
-    if (!folderId) return '';
-    return folders.find((f) => f.id === folderId)?.name ?? '';
+  function getFolder(folderId: string | null): Folder | null {
+    if (!folderId) return null;
+    return folders.find((f) => f.id === folderId) ?? null;
   }
 
   function closeSwipeContainer(target: EventTarget | null): void {
@@ -243,237 +336,356 @@
   class="w-full pane-list shrink-0 flex flex-col border-r h-full relative"
   style="background: var(--m-list); border-color: var(--m-border);"
 >
-  <!-- Top Bar (Apple Notes Minimalist Header: Collapse Toggle + Expandable Search) -->
-  <div class="min-h-12 px-2.5 flex items-center justify-between gap-1.5 shrink-0">
-    {#if isSearchOpen}
-      <div class="relative flex-1 flex items-center min-w-0">
-        <svg
-          aria-hidden="true"
-          class="absolute left-2.5 pointer-events-none"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          style="color: var(--m-muted);"
+  <!-- Top Bar (Batch Mode Bar OR Apple Notes Minimalist Header) -->
+  {#if batchMode}
+    <div class="min-h-12 px-3 flex items-center justify-between gap-2 shrink-0 border-b" style="border-color: var(--m-border);">
+      <button
+        type="button"
+        class="inline-flex items-center gap-2 text-sm font-medium transition-opacity hover:opacity-80"
+        style="color: var(--m-fg);"
+        onclick={toggleSelectAll}
+      >
+        <span
+          class="w-[18px] h-[18px] rounded-full border-[1.6px] inline-flex items-center justify-center shrink-0 transition-colors"
+          style="
+            border-color: {allSelected ? 'var(--m-accent)' : 'color-mix(in srgb, var(--m-muted) 65%, transparent)'};
+            background: {allSelected ? 'var(--m-accent)' : 'transparent'};
+            color: #ffffff;
+          "
         >
-          <circle cx="11" cy="11" r="8" />
-          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-        </svg>
-        <input
-          bind:this={searchInputEl}
-          value={searchQuery}
-          type="search"
-          aria-label="搜索备忘录"
-          placeholder="搜索备忘录..."
-          class="w-full pl-8 pr-7 py-1.5 rounded-lg text-xs border outline-none transition-colors"
-          style="background: var(--m-card); border-color: var(--m-accent); color: var(--m-fg);"
-          oninput={(e) => onSearchChange((e.currentTarget as HTMLInputElement).value)}
-          onkeydown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              closeSearch(true);
-            }
-          }}
-          onblur={() => {
-            if (!searchQuery.trim()) {
-              searchExpanded = false;
-            }
-          }}
-        />
-        <button
-          type="button"
-          class="absolute right-1.5 p-1 rounded hover:opacity-80"
-          style="color: var(--m-muted);"
-          title="关闭搜索"
-          aria-label="关闭搜索"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => closeSearch(true)}
-        >
-          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
-      </div>
-    {:else}
-      <div class="flex items-center gap-1 min-w-0">
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors"
-          style="color: var(--m-muted);"
-          title="展开/收起文件夹栏"
-          aria-label="展开或收起文件夹栏"
-          onclick={onToggleSidebar}
-        >
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <rect x="3" y="3" width="18" height="18" rx="2" />
-            <line x1="9" y1="3" x2="9" y2="21" />
-          </svg>
-        </button>
-      </div>
+          {#if allSelected}
+            <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          {/if}
+        </span>
+        <span>{allSelected ? '取消全选' : '全选'}</span>
+      </button>
 
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors"
-          style="color: var(--m-muted);"
-          title="搜索当前列表"
-          aria-label="搜索备忘录"
-          onclick={focusSearch}
+      <button
+        type="button"
+        class="px-2 py-1 rounded-lg text-sm font-medium transition-opacity hover:opacity-80"
+        style="color: var(--m-accent);"
+        onclick={exitBatchMode}
+      >
+        完成
+      </button>
+    </div>
+  {:else}
+    <div class="min-h-12 px-2.5 flex items-center gap-1 shrink-0">
+      <div class="relative flex-1 min-w-0 h-9 flex items-center">
+        <!-- Default Actions Layer (Sidebar Toggle + Batch Select + Search Trigger + Trash Empty) -->
+        <div
+          class="search-header-actions w-full flex items-center justify-between gap-1.5"
+          class:search-open={isSearchOpen}
+          inert={isSearchOpen}
         >
-          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <button
+            type="button"
+            class="touch-btn flex items-center justify-center rounded-lg transition-colors"
+            style="color: var(--m-muted);"
+            aria-label="展开或收起文件夹栏"
+            onclick={onToggleSidebar}
+          >
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
+          </button>
+
+          <div class="flex items-center gap-1 shrink-0">
+            {#if notes.length > 0}
+              <button
+                type="button"
+                class="touch-btn flex items-center justify-center rounded-lg transition-colors"
+                style="color: var(--m-muted);"
+                aria-label="批量选择"
+                onclick={() => enterBatchMode()}
+              >
+                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="5" width="6" height="6" rx="1.5" />
+                  <path d="M5 8l1.2 1.2L8.2 7" />
+                  <line x1="13" y1="8" x2="21" y2="8" />
+                  <rect x="3" y="14" width="6" height="6" rx="1.5" />
+                  <line x1="13" y1="17" x2="21" y2="17" />
+                </svg>
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="touch-btn flex items-center justify-center rounded-lg transition-colors"
+              style="color: var(--m-muted);"
+              aria-label="搜索"
+              onclick={focusSearch}
+            >
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </button>
+
+            {#if isTrash && notes.length > 0}
+              <button
+                type="button"
+                class="touch-btn px-2.5 py-1 rounded-lg text-[13px] font-medium"
+                style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
+                onclick={onEmptyTrash}
+              >
+                清空
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Animated Expanding Search Input Layer -->
+        <div
+          class="search-expand-bar absolute inset-0 flex items-center"
+          class:open={isSearchOpen}
+          inert={!isSearchOpen}
+        >
+          <svg
+            aria-hidden="true"
+            class="absolute left-2.5 pointer-events-none"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            style="color: var(--m-muted);"
+          >
             <circle cx="11" cy="11" r="8" />
             <line x1="21" y1="21" x2="16.65" y2="16.65" />
           </svg>
-        </button>
-
-        {#if isTrash && notes.length > 0}
+          <input
+            bind:this={searchInputEl}
+            value={searchQuery}
+            type="search"
+            aria-label="搜索"
+            placeholder="搜索"
+            class="w-full pl-9 pr-8 py-1.5 rounded-lg text-sm border outline-none transition-colors"
+            style="background: var(--m-card); border-color: var(--m-accent); color: var(--m-fg);"
+            oninput={(e) => onSearchChange((e.currentTarget as HTMLInputElement).value)}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                closeSearch(true);
+              }
+            }}
+            onblur={() => {
+              if (!searchQuery.trim()) {
+                searchExpanded = false;
+              }
+            }}
+          />
           <button
             type="button"
-            class="touch-btn px-2.5 py-1 rounded-lg text-xs font-medium"
-            style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
-            onclick={onEmptyTrash}
+            class="absolute right-1.5 p-1 rounded hover:opacity-80"
+            style="color: var(--m-muted);"
+            aria-label="关闭搜索"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => closeSearch(true)}
           >
-            清空
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
           </button>
-        {/if}
+        </div>
       </div>
-    {/if}
-  </div>
+
+      {#if !isTrash}
+        <button
+          type="button"
+          data-keep-draft="true"
+          class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg shrink-0 transition-colors hover:opacity-80"
+          style="color: var(--m-accent);"
+          aria-label="新建备忘录"
+          onclick={onCreateNote}
+        >
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   {#if isTrash}
-    <div class="mx-3 mb-2 px-2.5 py-2 rounded-lg text-xs" style="background: var(--m-hover); color: var(--m-muted);">
+    <div class="mx-3 mb-2 px-3 py-2 rounded-lg text-[13px]" style="background: var(--m-hover); color: var(--m-muted);">
       已删除的备忘录将在 30 天后自动永久清理。左滑卡片可快速恢复或彻底删除。
     </div>
   {:else}
-    <div class="min-[560px]:hidden px-3.5 pb-1 text-xs opacity-65" style="color: var(--m-muted);">
+    <div class="min-[560px]:hidden px-3.5 pb-1 text-[13px] opacity-65" style="color: var(--m-muted);">
       左滑卡片可快捷置顶或删除
     </div>
   {/if}
 
   <!-- Notes Scroll List (Pure CSS Scroll-Snap Swipe-to-Reveal on Mobile + Right-Click Context Menu on Desktop) -->
   <div
-    class="flex-1 overflow-y-auto thin-scroll px-2 pb-24 space-y-1"
+    class="flex-1 overflow-y-auto thin-scroll px-2 pb-24 min-[560px]:pb-4 space-y-1"
     onscroll={() => {
       if (contextNote) closeNoteContextMenu();
     }}
   >
     {#if notes.length === 0}
-      <div class="py-14 px-4 text-center text-xs" style="color: var(--m-muted);">
-        {searchQuery ? '未找到匹配的备忘录' : isTrash ? '废纸篓是空的' : '还没有备忘录，点击下方 + 开始记录'}
+      <div class="py-14 px-4 text-center text-sm" style="color: var(--m-muted);">
+        {searchQuery ? '未找到匹配的备忘录' : isTrash ? '废纸篓是空的' : '还没有备忘录，点击 + 开始记录'}
       </div>
     {:else}
       {#snippet noteCard(note: Note)}
         {@const meta = extractNoteMeta(note.content)}
-        {@const selected = note.id === activeNoteId}
-        {@const folderName = activeNav === 'all' || activeNav === 'pinned' ? getFolderName(note.folder_id) : ''}
+        {@const selected = batchMode ? selectedIdSet.has(note.id) : note.id === activeNoteId}
+        {@const folder = activeNav === 'all' || activeNav === 'pinned' ? getFolder(note.folder_id) : null}
 
-        <div class="swipe-reveal">
+        <div class={batchMode ? '' : 'swipe-reveal'}>
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
-            class="swipe-reveal-content rounded-xl px-3 py-2.5 transition-colors select-none"
+            class="swipe-reveal-content rounded-xl px-3 py-2.5 transition-colors select-none flex items-start gap-2.5"
             style="background: {selected ? 'var(--m-active)' : contextNote?.id === note.id ? 'var(--m-hover)' : 'var(--m-list)'};"
             onmousedown={(e) => {
               if (e.button === 2) e.preventDefault();
             }}
-            onclick={() => onSelectNote(note.id)}
+            onclick={(e) => {
+              if (batchMode) {
+                toggleSelectNote(note.id, e.shiftKey);
+              } else {
+                onSelectNote(note.id);
+              }
+            }}
             oncontextmenu={(e) => openNoteContextMenu(note, e)}
           >
-            <div class="flex items-center gap-1.5 min-w-0 mb-0.5">
-              {#if note.is_pinned && !note.deleted_at}
-                <svg aria-hidden="true" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" class="shrink-0" style="color: var(--m-accent);">
-                  <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-                </svg>
-              {/if}
-              <span class="text-xs font-semibold truncate" style="color: var(--m-fg);">
-                {@html highlightMatch(meta.title, searchQuery)}
-              </span>
-            </div>
-
-            <div class="text-xs truncate mb-1.5" style="color: var(--m-muted);">
-              {@html highlightMatch(meta.summary, searchQuery)}
-            </div>
-
-            <div class="flex items-center justify-between gap-2 text-xs" style="color: var(--m-muted);">
-              <div class="flex items-center gap-1.5 min-w-0 opacity-80">
-                <span class="tabular-nums shrink-0">{formatRelativeTime(note.updated_at)}</span>
-                {#if folderName}
-                  <span class="opacity-45">·</span>
-                  <span class="truncate">{folderName}</span>
+            {#if batchMode}
+              <span
+                aria-hidden="true"
+                class="mt-0.5 w-[18px] h-[18px] rounded-full border-[1.6px] inline-flex items-center justify-center shrink-0 transition-colors"
+                style="
+                  border-color: {selected ? 'var(--m-accent)' : 'color-mix(in srgb, var(--m-muted) 65%, transparent)'};
+                  background: {selected ? 'var(--m-accent)' : 'transparent'};
+                  color: #ffffff;
+                "
+              >
+                {#if selected}
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
                 {/if}
+              </span>
+            {/if}
+
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0 {meta.summary ? 'mb-0.5' : 'mb-1.5'}">
+                {#if note.is_pinned && !note.deleted_at}
+                  <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" class="shrink-0" style="color: var(--m-accent);">
+                    <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                  </svg>
+                {/if}
+                <span class="text-sm font-semibold truncate" style="color: var(--m-fg);">
+                  {@html highlightMatch(meta.title, searchQuery)}
+                </span>
               </div>
 
-              {#if note.deleted_at}
-                <span class="opacity-75 shrink-0">30 天内可恢复</span>
+              {#if meta.summary}
+                <div class="text-[13px] truncate mb-1.5" style="color: var(--m-muted);">
+                  {@html highlightMatch(meta.summary, searchQuery)}
+                </div>
               {/if}
+
+              <div class="flex items-center justify-between gap-2 text-xs" style="color: var(--m-muted);">
+                <span class="tabular-nums shrink-0 opacity-80">{formatRelativeTime(note.updated_at)}</span>
+
+                {#if note.deleted_at}
+                  <span class="opacity-75 shrink-0">30 天内可恢复</span>
+                {:else if folder}
+                  <span class="inline-flex items-center gap-1 min-w-0 max-w-[58%] justify-end">
+                    <svg
+                      aria-hidden="true"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill={folder.color ? 'currentColor' : 'none'}
+                      fill-opacity={folder.color ? '0.2' : '0'}
+                      stroke="currentColor"
+                      stroke-width="2"
+                      class="shrink-0"
+                      style="color: {folder.color ?? 'var(--m-muted)'};"
+                    >
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                    <span class="truncate opacity-85">{folder.name}</span>
+                  </span>
+                {/if}
+              </div>
             </div>
           </div>
 
-          <!-- Swipe-to-Reveal Action Strip -->
-          <div class="swipe-reveal-panel" role="group" aria-label="{meta.title} 快捷操作">
-            {#if !note.deleted_at}
-              <button
-                type="button"
-                tabindex="-1"
-                class="px-3.5 text-xs font-medium text-white flex items-center justify-center"
-                style="background: var(--m-accent);"
-                aria-label="{note.is_pinned ? '取消置顶' : '置顶'} {meta.title}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  closeSwipeContainer(e.currentTarget);
-                  onTogglePin(note.id);
-                }}
-              >
-                {note.is_pinned ? '取消置顶' : '置顶'}
-              </button>
-              <button
-                type="button"
-                tabindex="-1"
-                class="px-3.5 text-xs font-medium text-white flex items-center justify-center"
-                style="background: var(--m-danger);"
-                aria-label="删除 {meta.title}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  closeSwipeContainer(e.currentTarget);
-                  onSoftDelete(note.id);
-                }}
-              >
-                删除
-              </button>
-            {:else}
-              <button
-                type="button"
-                tabindex="-1"
-                class="px-3.5 text-xs font-medium text-white flex items-center justify-center"
-                style="background: var(--m-accent);"
-                aria-label="恢复 {meta.title}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  closeSwipeContainer(e.currentTarget);
-                  onRestore(note.id);
-                }}
-              >
-                恢复
-              </button>
-              <button
-                type="button"
-                tabindex="-1"
-                class="px-3.5 text-xs font-medium text-white flex items-center justify-center"
-                style="background: var(--m-danger);"
-                aria-label="彻底删除 {meta.title}"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  closeSwipeContainer(e.currentTarget);
-                  onPurge(note.id);
-                }}
-              >
-                彻底删除
-              </button>
-            {/if}
-          </div>
+          {#if !batchMode}
+            <!-- Swipe-to-Reveal Action Strip -->
+            <div class="swipe-reveal-panel" role="group" aria-label="{meta.title} 快捷操作">
+              {#if !note.deleted_at}
+                <button
+                  type="button"
+                  tabindex="-1"
+                  class="px-3.5 text-[13px] font-medium text-white flex items-center justify-center"
+                  style="background: var(--m-accent);"
+                  aria-label="{note.is_pinned ? '取消置顶' : '置顶'} {meta.title}"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    closeSwipeContainer(e.currentTarget);
+                    onTogglePin(note.id);
+                  }}
+                >
+                  {note.is_pinned ? '取消置顶' : '置顶'}
+                </button>
+                <button
+                  type="button"
+                  tabindex="-1"
+                  class="px-3.5 text-[13px] font-medium text-white flex items-center justify-center"
+                  style="background: var(--m-danger);"
+                  aria-label="删除 {meta.title}"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    closeSwipeContainer(e.currentTarget);
+                    onSoftDelete(note.id);
+                  }}
+                >
+                  删除
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  tabindex="-1"
+                  class="px-3.5 text-[13px] font-medium text-white flex items-center justify-center"
+                  style="background: var(--m-accent);"
+                  aria-label="恢复 {meta.title}"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    closeSwipeContainer(e.currentTarget);
+                    onRestore(note.id);
+                  }}
+                >
+                  恢复
+                </button>
+                <button
+                  type="button"
+                  tabindex="-1"
+                  class="px-3.5 text-[13px] font-medium text-white flex items-center justify-center"
+                  style="background: var(--m-danger);"
+                  aria-label="彻底删除 {meta.title}"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    closeSwipeContainer(e.currentTarget);
+                    onPurge(note.id);
+                  }}
+                >
+                  彻底删除
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/snippet}
 
@@ -482,7 +694,7 @@
           <button
             type="button"
             aria-expanded={pinnedOpen}
-            class="w-full px-2 py-1 rounded-lg flex items-center gap-1.5 text-xs font-medium select-none transition-colors"
+            class="w-full px-2 py-1 rounded-lg flex items-center gap-1.5 text-[13px] font-medium select-none transition-colors"
             style="color: var(--m-muted);"
             onclick={togglePinnedOpen}
           >
@@ -490,8 +702,8 @@
               aria-hidden="true"
               class="collapsible-chevron shrink-0"
               class:open={pinnedOpen}
-              width="12"
-              height="12"
+              width="14"
+              height="14"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -513,39 +725,15 @@
           </div>
         </div>
         {#if regularNotes.length > 0}
-          <div class="pt-2">
-            <button
-              type="button"
-              aria-expanded={regularOpen}
-              class="w-full px-2 py-1 rounded-lg flex items-center gap-1.5 text-xs font-medium select-none transition-colors"
-              style="color: var(--m-muted);"
-              onclick={toggleRegularOpen}
-            >
-              <svg
-                aria-hidden="true"
-                class="collapsible-chevron shrink-0"
-                class:open={regularOpen}
-                width="12"
-                height="12"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.2"
-              >
-                <polyline points="6 9 12 15 18 9" />
-              </svg>
-              <span>备忘录</span>
-              <span class="tabular-nums opacity-70">{regularNotes.length}</span>
-            </button>
-            <div class="collapsible-body" class:open={regularOpen} inert={!regularOpen}>
-              <div class="overflow-hidden">
-                <div class="pt-1 space-y-1">
-                  {#each regularNotes as note (note.id)}
-                    {@render noteCard(note)}
-                  {/each}
-                </div>
-              </div>
-            </div>
+          <div
+            class="my-2.5 mx-2.5 h-px rounded-full"
+            style="background: color-mix(in srgb, var(--m-fg) 22%, transparent);"
+            role="separator"
+          ></div>
+          <div class="space-y-1">
+            {#each regularNotes as note (note.id)}
+              {@render noteCard(note)}
+            {/each}
           </div>
         {/if}
       {:else}
@@ -570,7 +758,7 @@
     "
   >
     {#if contextNote}
-      <div class="w-36 p-1 space-y-0.5 text-xs">
+      <div class="w-36 p-1.5 space-y-0.5 text-sm">
         {#if !contextNote.deleted_at}
           <button
             type="button"
@@ -582,11 +770,30 @@
               if (target) onTogglePin(target.id);
             }}
           >
-            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M12 17v5" />
               <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
             </svg>
-            <span>{contextNote.is_pinned ? '取消置顶' : '置顶备忘录'}</span>
+            <span>{contextNote.is_pinned ? '取消置顶' : '置顶'}</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            style="color: var(--m-fg);"
+            onclick={() => {
+              const target = contextNote;
+              closeNoteContextMenu();
+              if (target) enterBatchMode(target.id);
+            }}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="5" width="6" height="6" rx="1.5" />
+              <path d="M5 8l1.2 1.2L8.2 7" />
+              <line x1="13" y1="8" x2="21" y2="8" />
+              <rect x="3" y="14" width="6" height="6" rx="1.5" />
+              <line x1="13" y1="17" x2="21" y2="17" />
+            </svg>
+            <span>批量选择</span>
           </button>
           <button
             type="button"
@@ -598,12 +805,12 @@
               if (target) onSoftDelete(target.id);
             }}
           >
-            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="3 6 5 6 21 6" />
               <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
               <path d="M10 11v6M14 11v6" />
             </svg>
-            <span>删除备忘录</span>
+            <span>删除</span>
           </button>
         {:else}
           <button
@@ -616,11 +823,30 @@
               if (target) onRestore(target.id);
             }}
           >
-            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="1 4 1 10 7 10" />
               <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
             </svg>
             <span>恢复备忘录</span>
+          </button>
+          <button
+            type="button"
+            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            style="color: var(--m-fg);"
+            onclick={() => {
+              const target = contextNote;
+              closeNoteContextMenu();
+              if (target) enterBatchMode(target.id);
+            }}
+          >
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="5" width="6" height="6" rx="1.5" />
+              <path d="M5 8l1.2 1.2L8.2 7" />
+              <line x1="13" y1="8" x2="21" y2="8" />
+              <rect x="3" y="14" width="6" height="6" rx="1.5" />
+              <line x1="13" y1="17" x2="21" y2="17" />
+            </svg>
+            <span>批量选择</span>
           </button>
           <button
             type="button"
@@ -632,7 +858,7 @@
               if (target) onPurge(target.id);
             }}
           >
-            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <polyline points="3 6 5 6 21 6" />
               <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
               <path d="M10 11v6M14 11v6" />
@@ -643,19 +869,61 @@
       </div>
     {/if}
   </div>
-  {#if !isTrash}
-    <div class="pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center">
+
+  <!-- Batch Action Bar -->
+  {#if batchMode}
+    <div
+      class="px-3 py-2.5 border-t flex items-center justify-between gap-2 shrink-0"
+      style="background: var(--m-card); border-color: var(--m-border);"
+    >
+      <span class="text-[13px] tabular-nums" style="color: var(--m-muted);">
+        已选 {selectedCount} 项
+      </span>
+      <div class="flex items-center gap-1.5">
+        {#if isTrash}
+          <button
+            type="button"
+            disabled={selectedCount === 0}
+            class="px-3 py-1.5 rounded-lg text-[13px] font-medium transition-opacity hover:opacity-85 disabled:opacity-40"
+            style="background: var(--m-accent-soft); color: var(--m-accent);"
+            onclick={() => onBatchRestore([...selectedIds])}
+          >
+            恢复
+          </button>
+          <button
+            type="button"
+            disabled={selectedCount === 0}
+            class="px-3 py-1.5 rounded-lg text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+            style="background: var(--m-danger); color: #ffffff;"
+            onclick={() => onBatchPurge([...selectedIds])}
+          >
+            彻底删除
+          </button>
+        {:else}
+          <button
+            type="button"
+            disabled={selectedCount === 0}
+            class="px-3.5 py-1.5 rounded-lg text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+            style="background: var(--m-danger); color: #ffffff;"
+            onclick={() => onBatchSoftDelete([...selectedIds])}
+          >
+            删除{selectedCount > 0 ? ` (${selectedCount})` : ''}
+          </button>
+        {/if}
+      </div>
+    </div>
+  {:else if !isTrash}
+    <div class="min-[560px]:hidden pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center">
       <button
         type="button"
         data-keep-draft="true"
-        class="pointer-events-auto create-note-fab w-13 h-13 min-[560px]:w-11 min-[560px]:h-11 rounded-full flex items-center justify-center"
-        title="新建备忘录 ({MOD_LABEL}N)"
+        class="pointer-events-auto create-note-fab w-14 h-14 rounded-full flex items-center justify-center"
         aria-label="新建备忘录"
         onclick={onCreateNote}
       >
         <svg
           aria-hidden="true"
-          class="w-[22px] h-[22px] min-[560px]:w-[19px] min-[560px]:h-[19px]"
+          class="w-[24px] h-[24px]"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"

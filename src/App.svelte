@@ -7,7 +7,13 @@
   import Sidebar from './lib/components/Sidebar.svelte';
   import { extractNoteMeta, isNoteContentEmpty } from './lib/editor/markdown';
   import { downloadBackupBundle, parseBackupFile } from './lib/export';
-  import { applyThemePreference, getSavedTheme, listenThemeStorageSync } from './lib/theme';
+  import { isMacPlatform } from './lib/platform';
+  import {
+    applyThemePreference,
+    getSavedTheme,
+    listenThemeStorageSync,
+    resolveEffectiveTheme,
+  } from './lib/theme';
   import type { Folder, NavView, Note, ThemePreference } from './lib/types';
 
   const PANE_WIDTHS_KEY = 'onememo_pane_widths_v1';
@@ -21,6 +27,8 @@
   type PendingDeleteAction =
     | { kind: 'soft'; noteId: string; title: string }
     | { kind: 'purge'; noteId: string; title: string }
+    | { kind: 'batch-soft'; noteIds: string[] }
+    | { kind: 'batch-purge'; noteIds: string[] }
     | { kind: 'empty-trash'; count: number };
 
   function loadSavedPaneWidths(): { sidebar: number; list: number } {
@@ -67,6 +75,18 @@
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let draftMaterializing: Promise<Note | null> | null = null;
 
+  // 记录备忘录被删空前的最后一次非空内容，用于自动删除后的「撤销」恢复原内容
+  const lastNonEmptyContent = new Map<string, string>();
+  const autoDeletingEmptyIds = new Set<string>();
+  let skipNextWindowClickEmptyCheck = false;
+
+  function markSkipWindowClickEmptyCheck(): void {
+    skipNextWindowClickEmptyCheck = true;
+    queueMicrotask(() => {
+      skipNextWindowClickEmptyCheck = false;
+    });
+  }
+
   // 桌面端三栏可拖拽宽度状态（含最小宽度约束）
   let sidebarWidth = $state(initialWidths.sidebar);
   let listWidth = $state(initialWidths.list);
@@ -107,6 +127,7 @@
       focusSearch: () => void;
       dismissOverlays: () => boolean;
       closeSearchIfOpen: () => boolean;
+      exitBatchMode: () => void;
     } | undefined
   >(undefined);
   let noteEditorRef = $state<
@@ -120,7 +141,6 @@
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
   let lastRootBackAt = 0;
 
-  const isNative = memoApi.isNative();
   // 窗口宽度不足三栏最小总宽 (750px) 时自动收起内联文件夹栏，保持「备忘录列表 + 编辑区」并排（对齐 Apple Notes）
   const canShowInlineSidebar = $derived(viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH);
   const sidebarInlineVisible = $derived(canShowInlineSidebar && sidebarDesktopOpen);
@@ -156,7 +176,6 @@
   });
 
   const allCount = $derived(allNotes.filter((n) => n.deleted_at === null).length);
-  const pinnedCount = $derived(allNotes.filter((n) => n.deleted_at === null && n.is_pinned).length);
   const trashCount = $derived(allNotes.filter((n) => n.deleted_at !== null).length);
 
   const folderCounts = $derived.by(() => {
@@ -169,7 +188,12 @@
     return map;
   });
 
-  function showToast(msg: string, actionLabel = '', actionCb: (() => void) | null = null): void {
+  function showToast(
+    msg: string,
+    actionLabel = '',
+    actionCb: (() => void) | null = null,
+    durationMs = 3400
+  ): void {
     toastMsg = msg;
     toastActionLabel = actionLabel;
     toastActionFn = actionCb;
@@ -178,7 +202,7 @@
       toastMsg = '';
       toastActionLabel = '';
       toastActionFn = null;
-    }, 3400);
+    }, durationMs);
   }
 
   // ---------- Desktop Three-Pane Drag Resizing ----------
@@ -186,7 +210,7 @@
   function startPaneResize(pane: 'sidebar' | 'list', e: PointerEvent): void {
     if (e.button !== 0) return;
     e.preventDefault();
-    discardEmptyDraft(true);
+    void cleanupEmptyActiveNote(true);
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     resizingPane = pane;
@@ -294,6 +318,77 @@
           ? prevNoteIdBeforeDraft
           : (visibleNotes[0]?.id ?? null);
     }
+  }
+
+  async function autoSoftDeleteEmptyNote(
+    noteId: string,
+    opts: { skipRefresh?: boolean } = {}
+  ): Promise<boolean> {
+    if (autoDeletingEmptyIds.has(noteId)) return false;
+    const target =
+      visibleNotes.find((n) => n.id === noteId) ?? allNotes.find((n) => n.id === noteId);
+    if (!target || target.deleted_at !== null || !isNoteContentEmpty(target.content)) {
+      return false;
+    }
+
+    autoDeletingEmptyIds.add(noteId);
+    const pending = pendingSaves.get(noteId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingSaves.delete(noteId);
+    }
+
+    const savedNonEmpty = lastNonEmptyContent.get(noteId);
+
+    try {
+      const inflight = inflightSaves.get(noteId);
+      if (inflight) await inflight;
+      await memoApi.softDeleteNote(noteId);
+      if (activeNoteId === noteId) {
+        mobileStage = 'list';
+      }
+      if (!opts.skipRefresh) {
+        await refreshAll(activeNoteId !== noteId);
+      }
+      showToast('空备忘录已移至「最近删除」', '撤销', () => {
+        void (async () => {
+          discardEmptyDraft(false);
+          const restored = await memoApi.restoreNote(noteId);
+          if (savedNonEmpty && !isNoteContentEmpty(savedNonEmpty)) {
+            await memoApi.updateNote(noteId, savedNonEmpty);
+          }
+          lastNonEmptyContent.delete(noteId);
+          activeNoteId = restored.id;
+          await refreshAll(true);
+        })();
+      });
+      return true;
+    } catch {
+      showToast('删除空备忘录失败，请重试');
+      return false;
+    } finally {
+      autoDeletingEmptyIds.delete(noteId);
+    }
+  }
+
+  async function cleanupEmptyActiveNote(
+    restoreSelection = true,
+    skipRefresh = false
+  ): Promise<boolean> {
+    if (draftNote && !draftMaterializing && isNoteContentEmpty(draftNote.content)) {
+      discardEmptyDraft(restoreSelection);
+      return true;
+    }
+    const current = activeNote;
+    if (
+      current &&
+      (!draftNote || current.id !== draftNote.id) &&
+      current.deleted_at === null &&
+      isNoteContentEmpty(current.content)
+    ) {
+      return autoSoftDeleteEmptyNote(current.id, { skipRefresh });
+    }
+    return false;
   }
 
   async function materializeDraftNow(allowEmpty = false): Promise<string | null> {
@@ -450,15 +545,22 @@
   }
 
   function handleSelectNav(nav: NavView): void {
-    discardEmptyDraft(false);
+    markSkipWindowClickEmptyCheck();
     activeNav = nav;
     mobileSidebarOpen = false;
     mobileStage = 'list';
-    void refreshVisible(false);
+    void (async () => {
+      const deleted = await cleanupEmptyActiveNote(false, true);
+      if (deleted) {
+        await refreshAll(false);
+      } else {
+        await refreshVisible(false);
+      }
+    })();
   }
 
   function handleSearchChange(q: string): void {
-    discardEmptyDraft(true);
+    void cleanupEmptyActiveNote(true);
     searchQuery = q;
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
@@ -476,6 +578,8 @@
         return;
       }
       await materializeDraftNow();
+    } else {
+      await cleanupEmptyActiveNote(true);
     }
 
     await flushAllPendingSaves();
@@ -490,7 +594,7 @@
 
     prevNoteIdBeforeDraft = activeNoteId;
     const folderId =
-      activeNav !== 'all' && activeNav !== 'pinned' ? activeNav : (folders[0]?.id ?? null);
+      activeNav !== 'all' && activeNav !== 'pinned' && activeNav !== 'trash' ? activeNav : null;
 
     const draft: Note = {
       id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -527,6 +631,16 @@
     }
 
     // Local-First 乐观更新内存态，按 noteId 防抖落盘 SQLite，切换/关闭前强制 flush
+    const existing =
+      visibleNotes.find((n) => n.id === noteId) ?? allNotes.find((n) => n.id === noteId);
+    if (isNoteContentEmpty(content)) {
+      if (existing && !isNoteContentEmpty(existing.content)) {
+        lastNonEmptyContent.set(noteId, existing.content);
+      }
+    } else {
+      lastNonEmptyContent.delete(noteId);
+    }
+
     const now = Date.now();
     allNotes = allNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
     visibleNotes = visibleNotes.map((n) => (n.id === noteId ? { ...n, content, updated_at: now } : n));
@@ -596,6 +710,20 @@
     deleteNoteDialogEl?.showModal();
   }
 
+  async function requestBatchSoftDelete(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    pendingDelete = { kind: 'batch-soft', noteIds: ids };
+    await tick();
+    deleteNoteDialogEl?.showModal();
+  }
+
+  async function requestBatchPurge(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    pendingDelete = { kind: 'batch-purge', noteIds: ids };
+    await tick();
+    deleteNoteDialogEl?.showModal();
+  }
+
   function isPointerOutsideDeleteDialog(e: PointerEvent): boolean {
     if (!deleteNoteDialogEl) return false;
     const r = deleteNoteDialogEl.getBoundingClientRect();
@@ -614,6 +742,10 @@
       void executeSoftDelete(action.noteId);
     } else if (action.kind === 'purge') {
       void executePurge(action.noteId);
+    } else if (action.kind === 'batch-soft') {
+      void executeBatchSoftDelete(action.noteIds);
+    } else if (action.kind === 'batch-purge') {
+      void executeBatchPurge(action.noteIds);
     } else if (action.kind === 'empty-trash') {
       void executeEmptyTrash();
     }
@@ -649,19 +781,85 @@
 
   async function executeEmptyTrash(): Promise<void> {
     await memoApi.emptyTrash();
+    noteListRef?.exitBatchMode();
     await refreshAll(false);
     showToast('已清空最近删除');
   }
 
-  async function handleCreateFolder(name: string): Promise<void> {
+  async function executeBatchSoftDelete(ids: string[]): Promise<void> {
+    const hasDraft = Boolean(draftNote && ids.includes(draftNote.id));
+    if (hasDraft) {
+      if (draftSaveTimer) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      draftNote = null;
+    }
+
+    const persistedIds = ids.filter((id) => !id.startsWith('draft_'));
+    for (const id of persistedIds) {
+      await flushNoteSave(id);
+    }
+
+    const deletedCount =
+      persistedIds.length > 0 ? await memoApi.batchSoftDeleteNotes(persistedIds) : 0;
+    const totalRemoved = deletedCount + (hasDraft ? 1 : 0);
+
+    if (activeNoteId && ids.includes(activeNoteId)) {
+      mobileStage = 'list';
+    }
+    noteListRef?.exitBatchMode();
+    await refreshAll(false);
+
+    if (persistedIds.length > 0 && deletedCount > 0) {
+      showToast(`已将 ${totalRemoved} 条备忘录移至「最近删除」`, '撤销', () => {
+        void memoApi.batchRestoreNotes(persistedIds).then(async () => {
+          await refreshAll(true);
+          showToast(`已恢复 ${persistedIds.length} 条备忘录`);
+        });
+      });
+    } else if (totalRemoved > 0) {
+      showToast('已移除草稿');
+    }
+  }
+
+  async function handleBatchRestore(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const restoredCount = await memoApi.batchRestoreNotes(ids);
+    noteListRef?.exitBatchMode();
+    await refreshAll(false);
+    showToast(`已恢复 ${restoredCount} 条备忘录`);
+  }
+
+  async function executeBatchPurge(ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const purgedCount = await memoApi.batchPurgeNotes(ids);
+    if (activeNoteId && ids.includes(activeNoteId)) {
+      mobileStage = 'list';
+    }
+    noteListRef?.exitBatchMode();
+    await refreshAll(false);
+    showToast(`已彻底删除 ${purgedCount} 条备忘录`);
+  }
+
+  async function handleCreateFolder(name: string, color: string | null): Promise<void> {
     try {
-      const created = await memoApi.createFolder(name);
+      const created = await memoApi.createFolder(name, color);
       activeNav = created.id;
       mobileSidebarOpen = false;
       await refreshAll(false);
       showToast(`已创建文件夹「${created.name}」`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err || '创建文件夹失败'));
+    }
+  }
+
+  async function handleUpdateFolderColor(id: string, color: string | null): Promise<void> {
+    try {
+      await memoApi.updateFolderColor(id, color);
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err || '更新文件夹颜色失败'));
     }
   }
 
@@ -686,8 +884,13 @@
     try {
       await flushAllPendingSaves();
       const bundle = await memoApi.exportBackupJson();
-      downloadBackupBundle(bundle);
-      showToast(`已导出 ${bundle.notes.length} 条备忘录与 ${bundle.folders.length} 个文件夹`);
+      const savedPath = await downloadBackupBundle(bundle);
+      showToast(
+        `已导出 ${bundle.notes.length} 条备忘录与 ${bundle.folders.length} 个文件夹至 ${savedPath}`,
+        '',
+        null,
+        5200
+      );
     } catch {
       showToast('导出备份失败，请重试');
     }
@@ -707,11 +910,58 @@
     }
   }
 
-  function cycleTheme(): void {
+  function cycleTheme(origin?: { x: number; y: number }): void {
     const order: ThemePreference[] = ['system', 'light', 'dark'];
     const next = order[(order.indexOf(theme) + 1) % order.length];
-    theme = next;
-    applyThemePreference(next);
+    const prevEffective = resolveEffectiveTheme(theme);
+    const nextEffective = resolveEffectiveTheme(next);
+
+    type ViewTransitionLike = { ready: Promise<void>; finished: Promise<void> };
+    type DocWithViewTransition = Document & {
+      startViewTransition?: (updateCallback: () => void | Promise<void>) => ViewTransitionLike;
+    };
+
+    const startVT = (document as DocWithViewTransition).startViewTransition;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (prevEffective === nextEffective || reduceMotion || typeof startVT !== 'function') {
+      theme = next;
+      applyThemePreference(next);
+      return;
+    }
+
+    const x = origin?.x ?? window.innerWidth / 2;
+    const y = origin?.y ?? window.innerHeight / 2;
+    const endRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y)
+    );
+
+    const transition = startVT.call(document, async () => {
+      theme = next;
+      applyThemePreference(next);
+      await tick();
+    });
+
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${endRadius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 460,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            pseudoElement: '::view-transition-new(root)',
+          }
+        );
+      })
+      .catch(() => {
+        // Ignore if superseded by a rapid subsequent toggle
+      });
   }
 
   function handleToggleSidebar(): void {
@@ -729,6 +979,12 @@
     }
     if (draftNote && isNoteContentEmpty(draftNote.content)) {
       discardEmptyDraft(true);
+    } else if (
+      activeNote &&
+      activeNote.deleted_at === null &&
+      isNoteContentEmpty(activeNote.content)
+    ) {
+      void autoSoftDeleteEmptyNote(activeNote.id);
     } else if (activeNoteId) {
       void flushNoteSave(activeNoteId);
     }
@@ -815,14 +1071,17 @@
       }
     };
 
-    // 点击编辑区外任意位置时，自动移除空内容的新建草稿（使用 click 避免 pointerdown 阶段列表位移导致误点）
+    // 点击编辑区外任意位置时，自动移除空草稿或软删除已清空内容的备忘录（使用 click 避免 pointerdown 阶段列表位移导致误点）
     const onWindowClick = (e: MouseEvent) => {
-      if (!draftNote || draftMaterializing || !isNoteContentEmpty(draftNote.content)) return;
+      if (skipNextWindowClickEmptyCheck) {
+        skipNextWindowClickEmptyCheck = false;
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (editorWrapEl?.contains(target)) return;
       if (target.closest('[data-keep-draft], dialog')) return;
-      discardEmptyDraft(true);
+      void cleanupEmptyActiveNote(true);
     };
 
     // 非系统全面屏手势环境（如 iOS WKWebView / 3键导航）下的左边缘右滑返回列表手势
@@ -864,13 +1123,15 @@
       vv.addEventListener('scroll', syncKeyboardOffset);
     }
 
+    const isMac = isMacPlatform();
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
-      const altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
+      const mod = isMac
+        ? e.metaKey && !e.ctrlKey && !e.altKey
+        : e.ctrlKey && !e.metaKey && !e.altKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         cmdPaletteRef?.open();
-      } else if ((altOnly || mod) && e.key.toLowerCase() === 'n') {
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
       } else if (mod && e.key.toLowerCase() === 'f') {
@@ -897,6 +1158,10 @@
         void flushAllPendingSaves();
       }
     };
+    // 全局禁用 WebView / 浏览器默认系统右键菜单，仅保留应用自定义右键菜单
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
 
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('click', onWindowClick);
@@ -904,6 +1169,7 @@
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
+    window.addEventListener('contextmenu', onContextMenu);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       if (hostWindow.__onememoHandleBack === handleBackNavigation) {
@@ -916,6 +1182,7 @@
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchend', onTouchEnd);
+      window.removeEventListener('contextmenu', onContextMenu);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (vv) {
         vv.removeEventListener('resize', syncKeyboardOffset);
@@ -944,18 +1211,17 @@
     {folders}
     {activeNav}
     {allCount}
-    {pinnedCount}
     {trashCount}
     {folderCounts}
     {theme}
-    {isNative}
     canInline={canShowInlineSidebar}
     inlineOpen={sidebarDesktopOpen}
     drawerOpen={mobileSidebarOpen}
     resizing={resizingPane === 'sidebar'}
     onSelectNav={handleSelectNav}
-    onCreateFolder={(name) => void handleCreateFolder(name)}
+    onCreateFolder={(name, color) => void handleCreateFolder(name, color)}
     onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
+    onUpdateFolderColor={(id, color) => void handleUpdateFolderColor(id, color)}
     onDeleteFolder={(id) => void handleDeleteFolder(id)}
     onExportBackup={() => void handleExportBackup()}
     onImportBackupFile={(file) => void handleImportBackupFile(file)}
@@ -977,7 +1243,6 @@
       aria-valuenow={clampedPaneWidths.sidebar}
       class="pane-resizer"
       class:resizing={resizingPane === 'sidebar'}
-      title="拖拽调整侧边栏宽度（双击恢复默认）"
       onpointerdown={(e) => startPaneResize('sidebar', e)}
       onpointermove={(e) => movePaneResize('sidebar', e)}
       onpointerup={endPaneResize}
@@ -1000,14 +1265,20 @@
       {searchQuery}
       onSearchChange={handleSearchChange}
       onSelectNote={(id) => {
+        markSkipWindowClickEmptyCheck();
+        const prevNote = activeNote;
         if (draftNote && draftNote.id !== id) {
           if (isNoteContentEmpty(draftNote.content)) {
             discardEmptyDraft(false);
           } else {
             void materializeDraftNow();
           }
-        } else if (activeNoteId && activeNoteId !== id) {
-          void flushNoteSave(activeNoteId);
+        } else if (prevNote && prevNote.id !== id) {
+          if (prevNote.deleted_at === null && isNoteContentEmpty(prevNote.content)) {
+            void autoSoftDeleteEmptyNote(prevNote.id);
+          } else {
+            void flushNoteSave(prevNote.id);
+          }
         }
         activeNoteId = id;
         mobileStage = 'editor';
@@ -1017,6 +1288,9 @@
       onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
       onPurge={(id) => void requestPurge(id)}
+      onBatchSoftDelete={(ids) => void requestBatchSoftDelete(ids)}
+      onBatchRestore={(ids) => void handleBatchRestore(ids)}
+      onBatchPurge={(ids) => void requestBatchPurge(ids)}
       onEmptyTrash={() => void requestEmptyTrash()}
       onToggleSidebar={handleToggleSidebar}
     />
@@ -1035,7 +1309,6 @@
     aria-valuenow={clampedPaneWidths.list}
     class="hidden min-[560px]:block pane-resizer"
     class:resizing={resizingPane === 'list'}
-    title="拖拽调整备忘录列表宽度（双击恢复默认）"
     onpointerdown={(e) => startPaneResize('list', e)}
     onpointermove={(e) => movePaneResize('list', e)}
     onpointerup={endPaneResize}
@@ -1055,6 +1328,7 @@
       bind:this={noteEditorRef}
       note={activeNote}
       {folders}
+      isTrashView={activeNav === 'trash'}
       onChangeContent={handleChangeContent}
       onEnsureNotePersisted={() => materializeDraftNow(true)}
       onMoveFolder={(id, fId) => void handleMoveFolder(id, fId)}
@@ -1064,7 +1338,7 @@
       onPurge={(id) => void requestPurge(id)}
       onCreateNote={() => void handleCreateNote()}
       onBackMobile={leaveMobileEditor}
-      onNotify={(msg) => showToast(msg)}
+      onNotify={(msg) => showToast(msg, '', null, msg.includes('至 ') ? 5200 : 3400)}
     />
   </div>
 
@@ -1073,10 +1347,11 @@
     <div
       role="status"
       aria-live="polite"
-      class="fixed bottom-[5.5rem] min-[560px]:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
+      data-keep-draft="true"
+      class="fixed bottom-[5.5rem] min-[560px]:bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl border text-sm flex items-center gap-3 shadow-lg max-w-[min(640px,92vw)]"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
-      <span class="truncate">{toastMsg}</span>
+      <span class="break-all leading-snug">{toastMsg}</span>
       {#if toastActionLabel && toastActionFn}
         <button
           type="button"
@@ -1121,20 +1396,24 @@
         class="rounded-2xl border p-5"
         style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
       >
-        <h1 id="delete-note-dialog-title" class="text-sm font-semibold mb-2">
+        <h1 id="delete-note-dialog-title" class="text-base font-semibold mb-2">
           {#if pendingDelete.kind === 'soft'}
             删除备忘录「{pendingDelete.title}」？
           {:else if pendingDelete.kind === 'purge'}
             彻底删除备忘录「{pendingDelete.title}」？
+          {:else if pendingDelete.kind === 'batch-soft'}
+            删除选中的 {pendingDelete.noteIds.length} 条备忘录？
+          {:else if pendingDelete.kind === 'batch-purge'}
+            彻底删除选中的 {pendingDelete.noteIds.length} 条备忘录？
           {:else}
             清空「最近删除」？
           {/if}
         </h1>
-        <p class="text-xs leading-relaxed mb-5" style="color: var(--m-muted);">
-          {#if pendingDelete.kind === 'soft'}
+        <p class="text-sm leading-relaxed mb-5" style="color: var(--m-muted);">
+          {#if pendingDelete.kind === 'soft' || pendingDelete.kind === 'batch-soft'}
             删除后将移至「最近删除」，30 天内仍可随时恢复。
-          {:else if pendingDelete.kind === 'purge'}
-            此操作不可撤销，该备忘录及其本地图片附件将被永久删除。
+          {:else if pendingDelete.kind === 'purge' || pendingDelete.kind === 'batch-purge'}
+            此操作不可撤销，所选备忘录及其本地图片附件将被永久删除。
           {:else}
             将永久删除废纸篓中的 <strong style="color: var(--m-fg);">{pendingDelete.count}</strong> 条备忘录，此操作不可撤销。
           {/if}
@@ -1145,7 +1424,7 @@
             type="submit"
             value="cancel"
             autofocus
-            class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85"
+            class="px-3.5 py-1.5 rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           >
             取消
@@ -1153,10 +1432,14 @@
           <button
             type="submit"
             value="confirm"
-            class="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90"
+            class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
             style="background: var(--m-danger); color: #ffffff;"
           >
-            {pendingDelete.kind === 'soft' ? '确认删除' : pendingDelete.kind === 'purge' ? '彻底删除' : '确认清空'}
+            {pendingDelete.kind === 'soft' || pendingDelete.kind === 'batch-soft'
+              ? '删除'
+              : pendingDelete.kind === 'purge' || pendingDelete.kind === 'batch-purge'
+                ? '彻底删除'
+                : '确认清空'}
           </button>
         </form>
       </div>
@@ -1168,19 +1451,33 @@
     notes={allNotes}
     {folders}
     onSelectNote={(id) => {
+      markSkipWindowClickEmptyCheck();
+      const prevNote = activeNote;
+      let deletingPrev = false;
       if (draftNote && draftNote.id !== id) {
         if (isNoteContentEmpty(draftNote.content)) {
           discardEmptyDraft(false);
         } else {
           void materializeDraftNow();
         }
-      } else if (activeNoteId && activeNoteId !== id) {
-        void flushNoteSave(activeNoteId);
+      } else if (prevNote && prevNote.id !== id) {
+        if (prevNote.deleted_at === null && isNoteContentEmpty(prevNote.content)) {
+          deletingPrev = true;
+        } else {
+          void flushNoteSave(prevNote.id);
+        }
       }
       activeNav = 'all';
       activeNoteId = id;
       mobileStage = 'editor';
-      void refreshVisible(true);
+      if (deletingPrev && prevNote) {
+        void (async () => {
+          await autoSoftDeleteEmptyNote(prevNote.id, { skipRefresh: true });
+          await refreshAll(true);
+        })();
+      } else {
+        void refreshVisible(true);
+      }
     }}
   />
 </div>

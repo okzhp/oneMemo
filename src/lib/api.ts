@@ -29,9 +29,9 @@ function seedFallbackStore(): FallbackStore {
 
   return {
     folders: [
-      { id: fPersonal, name: '个人随记', sort_order: 1, updated_at: now - 3600_000, deleted_at: null },
-      { id: fWork, name: '工作灵感', sort_order: 2, updated_at: now - 3500_000, deleted_at: null },
-      { id: fTodo, name: '日常清单', sort_order: 3, updated_at: now - 3400_000, deleted_at: null },
+      { id: fPersonal, name: '个人随记', color: '#f59e0b', sort_order: 1, updated_at: now - 3600_000, deleted_at: null },
+      { id: fWork, name: '工作灵感', color: '#3b82f6', sort_order: 2, updated_at: now - 3500_000, deleted_at: null },
+      { id: fTodo, name: '日常清单', color: '#10b981', sort_order: 3, updated_at: now - 3400_000, deleted_at: null },
     ],
     notes: [
       {
@@ -56,8 +56,8 @@ function seedFallbackStore(): FallbackStore {
           '## 全部快捷键一览',
           '| 操作 | 快捷键 | 说明 |',
           '| --- | --- | --- |',
-          '| 新建备忘录 | ⌘/Ctrl + N 或 Alt + N | 立即新建并聚焦标题（空内容点击别处自动移除） |',
-          '| 全局搜索备忘录 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |',
+          '| 新建备忘录 | ⌘/Ctrl + N | 立即新建并聚焦标题（空内容点击别处自动移除） |',
+          '| 全局搜索 | ⌘/Ctrl + K | 打开全局搜索面板，快速检索并跳转任意备忘录 |',
           '| 当前备忘录内查找 | ⌘/Ctrl + F | 在当前备忘录中高亮查找并上下切换匹配项 |',
           '| 置顶切换 | ⌘/Ctrl + P | 将重要备忘录固定在列表顶部 |',
           '| 全选整篇备忘录 | ⌘/Ctrl + A | 跨段落全选全文，支持复制、剪切、删除与粘贴替换 |',
@@ -152,9 +152,9 @@ export const memoApi = {
       .sort((a, b) => a.sort_order - b.sort_order);
   },
 
-  async createFolder(name: string): Promise<Folder> {
+  async createFolder(name: string, color?: string | null): Promise<Folder> {
     if (isTauriRuntime()) {
-      return invoke<Folder>('create_folder', { name });
+      return invoke<Folder>('create_folder', { name, color: color ?? null });
     }
     const trimmed = name.trim();
     if (!trimmed) throw new Error('文件夹名称不能为空');
@@ -167,6 +167,7 @@ export const memoApi = {
     const folder: Folder = {
       id: uuid(),
       name: trimmed,
+      color: color ?? null,
       sort_order: maxOrder + 1,
       updated_at: Date.now(),
       deleted_at: null,
@@ -198,6 +199,19 @@ export const memoApi = {
     return { ...target };
   },
 
+  async updateFolderColor(id: string, color: string | null): Promise<Folder> {
+    if (isTauriRuntime()) {
+      return invoke<Folder>('update_folder_color', { id, color });
+    }
+    const store = loadFallback();
+    const target = store.folders.find((f) => f.id === id && f.deleted_at === null);
+    if (!target) throw new Error('未找到指定文件夹');
+    target.color = color;
+    target.updated_at = Date.now();
+    saveFallback(store);
+    return { ...target };
+  },
+
   async deleteFolder(id: string): Promise<void> {
     if (isTauriRuntime()) {
       return invoke<void>('delete_folder', { id });
@@ -208,7 +222,6 @@ export const memoApi = {
       if (note.folder_id === id) {
         note.folder_id = null;
         note.version += 1;
-        note.updated_at = ts;
       }
     }
     const folder = store.folders.find((f) => f.id === id);
@@ -301,7 +314,6 @@ export const memoApi = {
     if (!note) throw new Error('未找到指定备忘录');
     note.folder_id = folder_id;
     note.version += 1;
-    note.updated_at = Date.now();
     saveFallback(store);
     return { ...note };
   },
@@ -359,6 +371,67 @@ export const memoApi = {
     store.notes = store.notes.filter((n) => n.deleted_at === null);
     for (const [attId, att] of Object.entries(store.attachments)) {
       if (trashedIds.has(att.note_id)) {
+        delete store.attachments[attId];
+      }
+    }
+    saveFallback(store);
+    return before - store.notes.length;
+  },
+
+  async batchSoftDeleteNotes(ids: string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    if (isTauriRuntime()) {
+      return invoke<number>('batch_soft_delete_notes', { ids });
+    }
+    const store = loadFallback();
+    const idSet = new Set(ids);
+    const ts = Date.now();
+    let count = 0;
+    for (const note of store.notes) {
+      if (idSet.has(note.id) && note.deleted_at === null) {
+        note.deleted_at = ts;
+        note.is_pinned = false;
+        note.version += 1;
+        note.updated_at = ts;
+        count += 1;
+      }
+    }
+    saveFallback(store);
+    return count;
+  },
+
+  async batchRestoreNotes(ids: string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    if (isTauriRuntime()) {
+      return invoke<number>('batch_restore_notes', { ids });
+    }
+    const store = loadFallback();
+    const idSet = new Set(ids);
+    const ts = Date.now();
+    let count = 0;
+    for (const note of store.notes) {
+      if (idSet.has(note.id) && note.deleted_at !== null) {
+        note.deleted_at = null;
+        note.version += 1;
+        note.updated_at = ts;
+        count += 1;
+      }
+    }
+    saveFallback(store);
+    return count;
+  },
+
+  async batchPurgeNotes(ids: string[]): Promise<number> {
+    if (ids.length === 0) return 0;
+    if (isTauriRuntime()) {
+      return invoke<number>('batch_purge_notes', { ids });
+    }
+    const store = loadFallback();
+    const idSet = new Set(ids);
+    const before = store.notes.length;
+    store.notes = store.notes.filter((n) => !idSet.has(n.id));
+    for (const [attId, att] of Object.entries(store.attachments)) {
+      if (idSet.has(att.note_id)) {
         delete store.attachments[attId];
       }
     }
@@ -468,5 +541,12 @@ export const memoApi = {
       notes_imported: notesImported,
       attachments_imported: attachmentsImported,
     };
+  },
+
+  async saveExportFile(filename: string, content: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string>('save_export_file', { filename, content });
+    }
+    return null;
   },
 };

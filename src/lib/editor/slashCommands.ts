@@ -39,6 +39,39 @@ export const MAX_TABLE_ROWS = 10;
 export const MIN_TABLE_COLS = 1;
 export const MAX_TABLE_COLS = 8;
 
+const SLASH_USAGE_STORAGE_KEY = 'onememo_slash_usage_v1';
+
+export type SlashUsageMap = Partial<Record<SlashCommandId, number>>;
+
+export function loadSlashUsage(): SlashUsageMap {
+  try {
+    const raw = localStorage.getItem(SLASH_USAGE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: SlashUsageMap = {};
+    for (const cmd of SLASH_COMMANDS) {
+      const count = parsed[cmd.id];
+      if (typeof count === 'number' && Number.isFinite(count) && count > 0) {
+        out[cmd.id] = Math.floor(count);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordSlashUsage(id: SlashCommandId, prev?: SlashUsageMap): SlashUsageMap {
+  const base = prev ? { ...prev } : loadSlashUsage();
+  base[id] = (base[id] ?? 0) + 1;
+  try {
+    localStorage.setItem(SLASH_USAGE_STORAGE_KEY, JSON.stringify(base));
+  } catch {
+    // ignore storage errors
+  }
+  return base;
+}
+
 export const SLASH_COMMANDS: SlashCommandItem[] = [
   {
     id: 'table',
@@ -149,19 +182,28 @@ function extractTableQueryAndDims(rawQuery: string): {
 }
 
 /**
- * 按精确匹配 > 主命令前缀 > 别名/中文前缀 > 中文子串 匹配斜杠快捷命令
- * 英文/拼音仅做前缀匹配，避免如 `photo` 误匹配 `/to` 等跨词串味
+ * 按精确匹配 > 主命令前缀 > 别名/中文前缀 > 中文子串 匹配斜杠快捷命令，
+ * 同匹配度（及无关键词展开时）按使用频率降序排列，默认顺序兜底。
+ * 英文/拼音仅做前缀匹配，避免如 `photo` 误匹配 `/to` 等跨词串味。
  */
-export function matchSlashCommands(rawQuery: string): SlashMatchResult {
+export function matchSlashCommands(rawQuery: string, usage: SlashUsageMap = {}): SlashMatchResult {
   const { term, dims } = extractTableQueryAndDims(rawQuery);
   if (!term) {
-    return { items: SLASH_COMMANDS, parsedTableDims: null };
+    const sorted = SLASH_COMMANDS.map((item, idx) => ({
+      item,
+      idx,
+      freq: usage[item.id] ?? 0,
+    }))
+      .sort((a, b) => b.freq - a.freq || a.idx - b.idx)
+      .map((entry) => entry.item);
+    return { items: sorted, parsedTableDims: null };
   }
 
   const isAsciiQuery = /^[a-z0-9]+$/i.test(term);
-  const scored: Array<{ item: SlashCommandItem; score: number }> = [];
+  const scored: Array<{ item: SlashCommandItem; score: number; freq: number; idx: number }> = [];
 
-  for (const item of SLASH_COMMANDS) {
+  for (let idx = 0; idx < SLASH_COMMANDS.length; idx += 1) {
+    const item = SLASH_COMMANDS[idx];
     const cmdName = item.command.slice(1).toLowerCase();
     const labelLower = item.label.toLowerCase();
     let score = 0;
@@ -180,11 +222,11 @@ export function matchSlashCommands(rawQuery: string): SlashMatchResult {
     }
 
     if (score > 0) {
-      scored.push({ item, score });
+      scored.push({ item, score, freq: usage[item.id] ?? 0, idx });
     }
   }
 
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => b.score - a.score || b.freq - a.freq || a.idx - b.idx);
   return {
     items: scored.map((entry) => entry.item),
     parsedTableDims: dims,

@@ -554,7 +554,7 @@ export function extractNoteMeta(content: string): NoteMeta {
 
   return {
     title: title || '新建备忘录',
-    summary: summary || (hasCode ? '[代码块]' : '无附加内容'),
+    summary: summary || (hasCode ? '[代码块]' : ''),
     totalTodos,
     doneTodos,
     hasTable,
