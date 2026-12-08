@@ -141,6 +141,22 @@
     });
   }
 
+  export function dismissOverlays(): boolean {
+    if (contextNote) {
+      closeNoteContextMenu();
+      return true;
+    }
+    return false;
+  }
+
+  export function closeSearchIfOpen(): boolean {
+    if (searchExpanded || searchQuery.length > 0) {
+      closeSearch(true);
+      return true;
+    }
+    return false;
+  }
+
   function closeSearch(clear = false): void {
     if (clear && searchQuery) {
       onSearchChange('');
@@ -224,10 +240,10 @@
 </script>
 
 <section
-  class="w-full pane-list shrink-0 flex flex-col border-r h-full"
+  class="w-full pane-list shrink-0 flex flex-col border-r h-full relative"
   style="background: var(--m-list); border-color: var(--m-border);"
 >
-  <!-- Top Bar (Apple Notes Minimalist Header: Collapse Toggles + Expandable Search + New Note) -->
+  <!-- Top Bar (Apple Notes Minimalist Header: Collapse Toggle + Expandable Search) -->
   <div class="min-h-12 px-2.5 flex items-center justify-between gap-1.5 shrink-0">
     {#if isSearchOpen}
       <div class="relative flex-1 flex items-center min-w-0">
@@ -322,21 +338,6 @@
           >
             清空
           </button>
-        {:else if !isTrash}
-          <button
-            type="button"
-            data-keep-draft="true"
-            class="touch-btn rounded-lg transition-opacity hover:opacity-90 flex items-center justify-center"
-            style="background: var(--m-accent); color: #ffffff;"
-            title="新建备忘录 ({MOD_LABEL}N)"
-            aria-label="新建备忘录"
-            onclick={onCreateNote}
-          >
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-          </button>
         {/if}
       </div>
     {/if}
@@ -354,14 +355,14 @@
 
   <!-- Notes Scroll List (Pure CSS Scroll-Snap Swipe-to-Reveal on Mobile + Right-Click Context Menu on Desktop) -->
   <div
-    class="flex-1 overflow-y-auto thin-scroll px-2 pb-6 space-y-1"
+    class="flex-1 overflow-y-auto thin-scroll px-2 pb-24 space-y-1"
     onscroll={() => {
       if (contextNote) closeNoteContextMenu();
     }}
   >
     {#if notes.length === 0}
       <div class="py-14 px-4 text-center text-xs" style="color: var(--m-muted);">
-        {searchQuery ? '未找到匹配的备忘录' : isTrash ? '废纸篓是空的' : '还没有备忘录，点击右上角 + 开始记录'}
+        {searchQuery ? '未找到匹配的备忘录' : isTrash ? '废纸篓是空的' : '还没有备忘录，点击下方 + 开始记录'}
       </div>
     {:else}
       {#snippet noteCard(note: Note)}
@@ -642,4 +643,29 @@
       </div>
     {/if}
   </div>
+  {#if !isTrash}
+    <div class="pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center">
+      <button
+        type="button"
+        data-keep-draft="true"
+        class="pointer-events-auto create-note-fab w-13 h-13 min-[560px]:w-11 min-[560px]:h-11 rounded-full flex items-center justify-center"
+        title="新建备忘录 ({MOD_LABEL}N)"
+        aria-label="新建备忘录"
+        onclick={onCreateNote}
+      >
+        <svg
+          aria-hidden="true"
+          class="w-[22px] h-[22px] min-[560px]:w-[19px] min-[560px]:h-[19px]"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.4"
+          stroke-linecap="round"
+        >
+          <line x1="12" y1="5" x2="12" y2="19" />
+          <line x1="5" y1="12" x2="19" y2="12" />
+        </svg>
+      </button>
+    </div>
+  {/if}
 </section>

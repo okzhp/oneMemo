@@ -96,17 +96,29 @@
   const pendingSaves = new Map<string, { content: string; timer: ReturnType<typeof setTimeout> }>();
   const inflightSaves = new Map<string, Promise<void>>();
 
+  const MOBILE_BREAKPOINT = 560;
+  const ROOT_BACK_EXIT_WINDOW_MS = 2000;
+
   let shellEl = $state<HTMLDivElement | null>(null);
   let editorWrapEl = $state<HTMLDivElement | null>(null);
-  let noteListRef = $state<{ focusSearch: () => void } | undefined>(undefined);
+  let sidebarRef = $state<{ dismissOverlays: () => boolean } | undefined>(undefined);
+  let noteListRef = $state<
+    {
+      focusSearch: () => void;
+      dismissOverlays: () => boolean;
+      closeSearchIfOpen: () => boolean;
+    } | undefined
+  >(undefined);
   let noteEditorRef = $state<
     {
       adoptNoteId: (oldId: string, newId: string) => void;
       focusTitle: () => void;
       openFind: () => void;
+      dismissOverlays: () => boolean;
     } | undefined
   >(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
+  let lastRootBackAt = 0;
 
   const isNative = memoApi.isNative();
   // 窗口宽度不足三栏最小总宽 (750px) 时自动收起内联文件夹栏，保持「备忘录列表 + 编辑区」并排（对齐 Apple Notes）
@@ -711,10 +723,86 @@
     }
   }
 
+  function leaveMobileEditor(): void {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    if (draftNote && isNoteContentEmpty(draftNote.content)) {
+      discardEmptyDraft(true);
+    } else if (activeNoteId) {
+      void flushNoteSave(activeNoteId);
+    }
+    mobileStage = 'list';
+  }
+
+  // Android 边缘滑动 / 返回键与移动端返回手势统一调度，返回 true 表示已消费不退出应用
+  function handleBackNavigation(): boolean {
+    const openDialog = document.querySelector<HTMLDialogElement>('dialog[open]');
+    if (openDialog) {
+      openDialog.close();
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (noteEditorRef?.dismissOverlays()) {
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (noteListRef?.dismissOverlays()) {
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (sidebarRef?.dismissOverlays()) {
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (mobileSidebarOpen) {
+      mobileSidebarOpen = false;
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    const isMobileViewport = viewportWidth < MOBILE_BREAKPOINT;
+    if (isMobileViewport && mobileStage === 'editor') {
+      leaveMobileEditor();
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (noteListRef?.closeSearchIfOpen()) {
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    if (isMobileViewport && activeNav !== 'all') {
+      handleSelectNav('all');
+      lastRootBackAt = 0;
+      return true;
+    }
+
+    // 根列表页二次返回确认保护，避免边缘误触直接退出应用
+    const now = Date.now();
+    if (now - lastRootBackAt < ROOT_BACK_EXIT_WINDOW_MS) {
+      lastRootBackAt = 0;
+      void flushAllPendingSaves();
+      return false;
+    }
+
+    lastRootBackAt = now;
+    showToast('再返回一次退出应用');
+    return true;
+  }
+
   onMount(() => {
     applyThemePreference(theme);
     viewportWidth = window.innerWidth;
     void refreshAll(false);
+
+    const hostWindow = window as Window & { __onememoHandleBack?: () => boolean };
+    hostWindow.__onememoHandleBack = handleBackNavigation;
 
     const stopStorageSync = listenThemeStorageSync((nextPref) => {
       theme = nextPref;
@@ -735,6 +823,33 @@
       if (editorWrapEl?.contains(target)) return;
       if (target.closest('[data-keep-draft], dialog')) return;
       discardEmptyDraft(true);
+    };
+
+    // 非系统全面屏手势环境（如 iOS WKWebView / 3键导航）下的左边缘右滑返回列表手势
+    let edgeSwipeStartX: number | null = null;
+    let edgeSwipeStartY = 0;
+    const onTouchStart = (e: TouchEvent) => {
+      if (viewportWidth >= MOBILE_BREAKPOINT || mobileStage !== 'editor' || e.touches.length !== 1) {
+        edgeSwipeStartX = null;
+        return;
+      }
+      const touch = e.touches[0];
+      if (touch.clientX <= 28) {
+        edgeSwipeStartX = touch.clientX;
+        edgeSwipeStartY = touch.clientY;
+      } else {
+        edgeSwipeStartX = null;
+      }
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (edgeSwipeStartX === null || e.changedTouches.length !== 1) return;
+      const touch = e.changedTouches[0];
+      const dx = touch.clientX - edgeSwipeStartX;
+      const dy = Math.abs(touch.clientY - edgeSwipeStartY);
+      edgeSwipeStartX = null;
+      if (dx > 64 && dx > dy * 1.6) {
+        handleBackNavigation();
+      }
     };
 
     // iOS / Android WKWebView 软键盘弹起视口补偿，避免底部快捷格式栏被遮挡
@@ -787,13 +902,20 @@
     window.addEventListener('click', onWindowClick);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('touchstart', onTouchStart, { passive: true });
+    window.addEventListener('touchend', onTouchEnd, { passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      if (hostWindow.__onememoHandleBack === handleBackNavigation) {
+        delete hostWindow.__onememoHandleBack;
+      }
       stopStorageSync();
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('click', onWindowClick);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('touchstart', onTouchStart);
+      window.removeEventListener('touchend', onTouchEnd);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (vv) {
         vv.removeEventListener('resize', syncKeyboardOffset);
@@ -818,6 +940,7 @@
   "
 >
   <Sidebar
+    bind:this={sidebarRef}
     {folders}
     {activeNav}
     {allCount}
@@ -940,12 +1063,7 @@
       onRestore={(id) => void handleRestore(id)}
       onPurge={(id) => void requestPurge(id)}
       onCreateNote={() => void handleCreateNote()}
-      onBackMobile={() => {
-        if (draftNote && isNoteContentEmpty(draftNote.content)) {
-          discardEmptyDraft(true);
-        }
-        mobileStage = 'list';
-      }}
+      onBackMobile={leaveMobileEditor}
       onNotify={(msg) => showToast(msg)}
     />
   </div>
@@ -955,7 +1073,7 @@
     <div
       role="status"
       aria-live="polite"
-      class="fixed bottom-16 min-[560px]:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
+      class="fixed bottom-[5.5rem] min-[560px]:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
       <span class="truncate">{toastMsg}</span>

@@ -164,6 +164,34 @@
     focusBlock(0, 'end');
   }
 
+  export function dismissOverlays(): boolean {
+    if (lightboxDialogEl?.open) {
+      lightboxDialogEl.close();
+      return true;
+    }
+    if (slashOpen) {
+      closeSlashMenu();
+      return true;
+    }
+    if (toolbarTableOpen) {
+      closeToolbarTablePicker();
+      return true;
+    }
+    if (folderMenuOpen) {
+      closeFolderMenu();
+      return true;
+    }
+    if (moreMenuOpen) {
+      closeMoreMenu();
+      return true;
+    }
+    if (findOpen) {
+      closeFind();
+      return true;
+    }
+    return false;
+  }
+
   export function openFind(): void {
     if (!note) return;
     closeSlashMenu();

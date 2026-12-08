@@ -897,3 +897,38 @@ mark.search-hl {
 .block-item-selected figure {
   background-color: color-mix(in srgb, var(--m-selection) 65%, var(--m-editor)) !important;
 }
+
+/* Bottom-centered circular Create Note FAB */
+.create-note-fab {
+  background: var(--m-accent);
+  color: #ffffff;
+  box-shadow:
+    0 6px 18px color-mix(in srgb, var(--m-accent) 34%, rgba(0, 0, 0, 0.22)),
+    0 2px 6px rgba(0, 0, 0, 0.14);
+  transition:
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 160ms ease,
+    opacity 160ms ease;
+}
+
+.create-note-fab:hover {
+  transform: translateY(-1px) scale(1.04);
+  box-shadow:
+    0 8px 22px color-mix(in srgb, var(--m-accent) 40%, rgba(0, 0, 0, 0.26)),
+    0 3px 8px rgba(0, 0, 0, 0.16);
+}
+
+.create-note-fab:active {
+  transform: scale(0.94);
+}
+
+.create-note-fab:focus-visible {
+  outline: 2px solid var(--m-accent);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .create-note-fab {
+    transition: none;
+  }
+}

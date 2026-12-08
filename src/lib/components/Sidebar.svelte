@@ -302,6 +302,26 @@
     }
   }
 
+  export function dismissOverlays(): boolean {
+    if (deleteDialogEl?.open) {
+      deleteDialogEl.close();
+      return true;
+    }
+    if (menuFolder) {
+      closeFolderMenu();
+      return true;
+    }
+    if (addingFolder) {
+      cancelAddFolder();
+      return true;
+    }
+    if (editingFolderId) {
+      cancelRenameFolder();
+      return true;
+    }
+    return false;
+  }
+
   const themeLabel = $derived(
     theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色模式' : '深色模式'
   );
