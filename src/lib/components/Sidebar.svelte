@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import { isImeConfirmEvent } from '../editor/ime';
   import type { Folder, NavView, ThemePreference } from '../types';
 
   interface Props {
@@ -16,6 +17,8 @@
     onCreateFolder: (name: string) => void;
     onRenameFolder: (id: string, name: string) => void;
     onDeleteFolder: (id: string) => void;
+    onExportBackup: () => void;
+    onImportBackupFile: (file: File) => void;
     onCycleTheme: () => void;
     onCloseMobile: () => void;
   }
@@ -34,6 +37,8 @@
     onCreateFolder,
     onRenameFolder,
     onDeleteFolder,
+    onExportBackup,
+    onImportBackupFile,
     onCycleTheme,
     onCloseMobile,
   }: Props = $props();
@@ -43,12 +48,16 @@
   let addFolderError = $state('');
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let cancelAddGuard = false;
+  let addCompEndAt: number | null = null;
 
   let editingFolderId = $state<string | null>(null);
   let editFolderName = $state('');
   let editFolderError = $state('');
   let editInputEl = $state<HTMLInputElement | null>(null);
   let cancelEditGuard = false;
+  let editCompEndAt: number | null = null;
+
+  let backupFileInput = $state<HTMLInputElement | null>(null);
 
   // Delete folder confirmation <dialog> state
   let pendingDeleteFolder = $state<Folder | null>(null);
@@ -181,6 +190,19 @@
   );
 </script>
 
+<input
+  bind:this={backupFileInput}
+  type="file"
+  accept="application/json,.json"
+  class="hidden"
+  onchange={(e) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (file) onImportBackupFile(file);
+    input.value = '';
+  }}
+/>
+
 {#if mobileOpen}
   <button
     type="button"
@@ -311,8 +333,12 @@
         oninput={() => {
           addFolderError = isDuplicateName(newFolderName) ? '已存在同名文件夹' : '';
         }}
+        oncompositionend={(e) => {
+          addCompEndAt = e.timeStamp;
+        }}
         onkeydown={(e) => {
           if (e.key === 'Enter') {
+            if (isImeConfirmEvent(e, addCompEndAt)) return;
             e.preventDefault();
             submitFolder(false);
           } else if (e.key === 'Escape') {
@@ -344,8 +370,12 @@
             oninput={() => {
               editFolderError = isDuplicateName(editFolderName, folder.id) ? '已存在同名文件夹' : '';
             }}
+            oncompositionend={(e) => {
+              editCompEndAt = e.timeStamp;
+            }}
             onkeydown={(e) => {
               if (e.key === 'Enter') {
+                if (isImeConfirmEvent(e, editCompEndAt)) return;
                 e.preventDefault();
                 submitRenameFolder(folder, false);
               } else if (e.key === 'Escape') {
@@ -415,6 +445,28 @@
         </div>
       {/if}
     {/each}
+  </div>
+
+  <!-- Local Backup Export / Import -->
+  <div class="px-2.5 py-2 border-t flex items-center gap-1.5 text-xs shrink-0" style="border-color: var(--m-border);">
+    <button
+      type="button"
+      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity cursor-pointer text-center hover:opacity-85"
+      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
+      title="导出全部文件夹、备忘录与图片为 JSON 备份"
+      onclick={onExportBackup}
+    >
+      导出备份
+    </button>
+    <button
+      type="button"
+      class="flex-1 py-1.5 px-2 rounded-lg border transition-opacity cursor-pointer text-center hover:opacity-85"
+      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
+      title="从 JSON 备份文件合并导入本地数据"
+      onclick={() => backupFileInput?.click()}
+    >
+      导入备份
+    </button>
   </div>
 
   <!-- Footer: Theme Switch & Storage Indicator -->

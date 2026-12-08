@@ -42,6 +42,8 @@ pub fn run() {
             commands::save_attachment,
             commands::get_attachment,
             commands::delete_attachment,
+            commands::export_backup_json,
+            commands::import_backup_json,
         ])
         .run(tauri::generate_context!())
         .expect("error while running oneMemo application");

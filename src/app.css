@@ -168,6 +168,23 @@ body,
   color: var(--m-fg);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
+  overflow-wrap: break-word;
+}
+
+:root {
+  --touch-target: 28px;
+  --kb-offset: 0px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --touch-target: 40px;
+  }
+}
+
+.touch-btn {
+  min-block-size: var(--touch-target);
+  min-inline-size: var(--touch-target);
 }
 
 .safe-area-shell {
@@ -177,6 +194,43 @@ body,
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
+}
+
+.editor-scroller {
+  scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* Pure CSS Scroll-Snap Swipe-to-Reveal (compositor-driven, zero touchmove jank) */
+.swipe-reveal {
+  display: grid;
+  grid-template-columns: 100% max-content;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+  overscroll-behavior: auto;
+  overscroll-behavior: chain;
+  border-radius: 0.75rem;
+}
+
+.swipe-reveal::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .swipe-reveal {
+    scroll-behavior: smooth;
+  }
+}
+
+.swipe-reveal-content {
+  scroll-snap-align: start;
+  min-width: 0;
+}
+
+.swipe-reveal-panel {
+  scroll-snap-align: end;
+  display: flex;
+  align-items: stretch;
 }
 
 /* Scrollbar styling with legacy WebKit fallback per Modern Web Guidance */
@@ -209,7 +263,7 @@ dialog:modal {
   border: none;
   padding: 0;
   max-width: min(520px, calc(100vw - 32px));
-  max-height: calc(100vh - 64px);
+  max-height: calc(100dvh - 64px);
   color: var(--m-fg);
 }
 
@@ -260,6 +314,7 @@ dialog::backdrop {
   background: var(--m-code-bg);
   padding: 0.12em 0.38em;
   border-radius: 5px;
+  overflow-wrap: anywhere;
 }
 
 .rich-editable a {
@@ -267,6 +322,7 @@ dialog::backdrop {
   text-decoration: underline;
   text-underline-offset: 2px;
   cursor: pointer;
+  overflow-wrap: anywhere;
 }
 
 .block-h1 {
@@ -274,6 +330,7 @@ dialog::backdrop {
   font-weight: 700;
   line-height: 1.32;
   letter-spacing: -0.02em;
+  text-wrap: balance;
 }
 
 .block-h2 {
@@ -282,6 +339,7 @@ dialog::backdrop {
   line-height: 1.4;
   letter-spacing: -0.015em;
   margin-top: 0.4rem;
+  text-wrap: balance;
 }
 
 .block-h3 {
@@ -289,11 +347,13 @@ dialog::backdrop {
   font-weight: 600;
   line-height: 1.45;
   margin-top: 0.3rem;
+  text-wrap: balance;
 }
 
 .block-body {
   font-size: 0.9375rem;
   line-height: 1.72;
+  text-wrap: pretty;
 }
 
 .block-quote {

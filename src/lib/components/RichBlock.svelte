@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isImeConfirmEvent } from '../editor/ime';
   import { sanitizeInlineHtml } from '../editor/markdown';
   import type { SlashTriggerPayload } from '../editor/slashCommands';
   import type { TextBlockKind } from '../types';
@@ -47,6 +48,7 @@
 
   let el = $state<HTMLDivElement | null>(null);
   let composing = false;
+  let lastCompositionEndAt: number | null = null;
   let lastSyncedRev = -1;
   let lastEmittedHtml = '';
   let lastSlashSpan: { endOffset: number; length: number } | null = null;
@@ -313,7 +315,7 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (composing || e.isComposing) return;
+    if (composing || isImeConfirmEvent(e, lastCompositionEndAt)) return;
 
     if (allowSlashMenu && onSlashKeyDown && onSlashKeyDown(e)) {
       e.preventDefault();
@@ -437,8 +439,9 @@
   oncompositionstart={() => {
     composing = true;
   }}
-  oncompositionend={() => {
+  oncompositionend={(e) => {
     composing = false;
+    lastCompositionEndAt = e.timeStamp;
     handleInput();
   }}
   oninput={handleInput}

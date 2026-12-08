@@ -4,12 +4,23 @@
 
   interface Props {
     notes: Note[];
+    hasActiveNote: boolean;
     onSelectNote: (id: string) => void;
     onCreateNote: () => void;
+    onExportActiveMarkdown: () => void;
+    onExportBackup: () => void;
     onCycleTheme: () => void;
   }
 
-  let { notes, onSelectNote, onCreateNote, onCycleTheme }: Props = $props();
+  let {
+    notes,
+    hasActiveNote,
+    onSelectNote,
+    onCreateNote,
+    onExportActiveMarkdown,
+    onExportBackup,
+    onCycleTheme,
+  }: Props = $props();
 
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
@@ -36,6 +47,24 @@
     const term = query.trim().toLowerCase();
     const commands = [
       { id: 'cmd-new', kind: 'cmd' as const, label: '新建备忘录', hint: 'Alt+N', run: onCreateNote },
+      ...(hasActiveNote
+        ? [
+            {
+              id: 'cmd-export-md',
+              kind: 'cmd' as const,
+              label: '导出当前备忘录为 Markdown (.md)',
+              hint: '导出',
+              run: onExportActiveMarkdown,
+            },
+          ]
+        : []),
+      {
+        id: 'cmd-export-backup',
+        kind: 'cmd' as const,
+        label: '导出全库本地备份 (.json)',
+        hint: '备份',
+        run: onExportBackup,
+      },
       { id: 'cmd-theme', kind: 'cmd' as const, label: '切换外观主题（系统 / 浅色 / 深色）', hint: '外观', run: onCycleTheme },
     ].filter((c) => !term || c.label.toLowerCase().includes(term));
 
@@ -80,7 +109,7 @@
     style="background: var(--m-card); border-color: var(--m-border);"
   >
     <div class="flex items-center gap-2 px-3.5 py-2.5 border-b" style="border-color: var(--m-border);">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--m-muted);">
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--m-muted);">
         <circle cx="11" cy="11" r="8" />
         <line x1="21" y1="21" x2="16.65" y2="16.65" />
       </svg>
@@ -88,6 +117,7 @@
         bind:this={inputEl}
         bind:value={query}
         type="text"
+        aria-label="命令或备忘录关键词"
         placeholder="搜索备忘录或执行命令..."
         class="flex-1 bg-transparent text-xs outline-none"
         style="color: var(--m-fg);"
@@ -110,7 +140,7 @@
         {#each filteredItems as item (item.id)}
           <button
             type="button"
-            class="w-full px-3 py-2 rounded-lg flex items-center justify-between gap-3 text-xs text-left transition-colors cursor-pointer hover:opacity-90"
+            class="touch-btn w-full px-3 py-2 rounded-lg flex items-center justify-between gap-3 text-xs text-left transition-colors cursor-pointer hover:opacity-90"
             style="color: var(--m-fg);"
             onclick={() => {
               close();

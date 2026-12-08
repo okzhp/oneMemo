@@ -4,7 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use crate::models::{Attachment, CreateNoteInput, Folder, Note, NoteQuery, SaveAttachmentInput};
+use crate::models::{
+    Attachment, BackupBundle, CreateNoteInput, Folder, ImportSummary, Note, NoteQuery,
+    SaveAttachmentInput,
+};
 
 /// 废纸篓自动清理周期：30 天（毫秒）
 const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -734,6 +737,140 @@ impl Database {
             .map_err(|e| format!("failed to delete attachment: {e}"))?;
         Ok(())
     }
+
+    // ---------------- Local Backup Export / Import ----------------
+
+    /// 导出全部有效文件夹、备忘录及对应图片附件，用于本地备份或迁移
+    pub fn export_backup(&self) -> Result<BackupBundle, String> {
+        let folders = self.list_folders()?;
+        let notes = self.list_notes(&NoteQuery::default())?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT a.id, a.note_id, a.mime_type, a.data_base64, a.width, a.height, a.created_at
+                 FROM attachments a
+                 INNER JOIN notes n ON a.note_id = n.id
+                 WHERE n.deleted_at IS NULL",
+            )
+            .map_err(|e| format!("failed to prepare export attachments: {e}"))?;
+
+        let attachments = stmt
+            .query_map([], |row| {
+                Ok(Attachment {
+                    id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    mime_type: row.get(2)?,
+                    data_base64: row.get(3)?,
+                    width: row.get(4)?,
+                    height: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            })
+            .map_err(|e| format!("failed to query export attachments: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect export attachments: {e}"))?;
+
+        Ok(BackupBundle {
+            schema_version: 1,
+            exported_at: now_ms(),
+            folders,
+            notes,
+            attachments,
+        })
+    }
+
+    /// 幂等导入备份数据包：已存在记录仅在导入版本更新时覆盖，并自动重建 FTS5 索引
+    pub fn import_backup(&self, bundle: &BackupBundle) -> Result<ImportSummary, String> {
+        let mut folders_imported = 0usize;
+        let mut notes_imported = 0usize;
+        let mut attachments_imported = 0usize;
+
+        for folder in &bundle.folders {
+            let affected = self
+                .conn
+                .execute(
+                    "INSERT INTO folders (id, name, sort_order, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                       name = excluded.name,
+                       sort_order = excluded.sort_order,
+                       updated_at = excluded.updated_at,
+                       deleted_at = excluded.deleted_at
+                     WHERE excluded.updated_at >= folders.updated_at",
+                    params![
+                        folder.id,
+                        folder.name,
+                        folder.sort_order,
+                        folder.updated_at,
+                        folder.deleted_at
+                    ],
+                )
+                .map_err(|e| format!("failed to import folder: {e}"))?;
+            if affected > 0 {
+                folders_imported += 1;
+            }
+        }
+
+        for note in &bundle.notes {
+            let affected = self
+                .conn
+                .execute(
+                    "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                       folder_id = excluded.folder_id,
+                       content = excluded.content,
+                       is_pinned = excluded.is_pinned,
+                       version = excluded.version,
+                       updated_at = excluded.updated_at,
+                       deleted_at = excluded.deleted_at
+                     WHERE excluded.updated_at >= notes.updated_at",
+                    params![
+                        note.id,
+                        note.folder_id,
+                        note.content,
+                        i64::from(note.is_pinned),
+                        note.version,
+                        note.updated_at,
+                        note.deleted_at
+                    ],
+                )
+                .map_err(|e| format!("failed to import note: {e}"))?;
+            if affected > 0 {
+                self.upsert_fts(&note.id, &note.content)?;
+                notes_imported += 1;
+            }
+        }
+
+        for att in &bundle.attachments {
+            let affected = self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO attachments (id, note_id, mime_type, data_base64, width, height, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        att.id,
+                        att.note_id,
+                        att.mime_type,
+                        att.data_base64,
+                        att.width,
+                        att.height,
+                        att.created_at
+                    ],
+                )
+                .map_err(|e| format!("failed to import attachment: {e}"))?;
+            if affected > 0 {
+                attachments_imported += 1;
+            }
+        }
+
+        Ok(ImportSummary {
+            folders_imported,
+            notes_imported,
+            attachments_imported,
+        })
+    }
 }
 
 fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
@@ -882,5 +1019,48 @@ mod tests {
         db.seed_if_empty().expect("re-run seed");
         assert!(db.list_folders().expect("folders").is_empty());
         assert!(db.list_notes(&NoteQuery::default()).expect("notes").is_empty());
+    }
+
+    #[test]
+    fn test_backup_export_and_import() {
+        let src_db = Database::open_in_memory().expect("open src db");
+        let custom_folder = src_db.create_folder("旅行计划").expect("create folder");
+        let custom_note = src_db
+            .create_note(&CreateNoteInput {
+                folder_id: Some(custom_folder.id.clone()),
+                content: Some("# 京都行程\n- [ ] 清水寺\n- [x] 机票预订".to_string()),
+                is_pinned: Some(true),
+            })
+            .expect("create note");
+
+        src_db
+            .save_attachment(&SaveAttachmentInput {
+                note_id: custom_note.id.clone(),
+                mime_type: "image/jpeg".to_string(),
+                data_base64: "/9j/4AAQ".to_string(),
+                width: Some(640),
+                height: Some(480),
+            })
+            .expect("save att");
+
+        let bundle = src_db.export_backup().expect("export backup");
+        assert!(bundle.folders.iter().any(|f| f.name == "旅行计划"));
+        assert!(bundle.notes.iter().any(|n| n.id == custom_note.id));
+        assert_eq!(bundle.attachments.len(), 1);
+
+        let dst_db = Database::open_in_memory().expect("open dst db");
+        let summary = dst_db.import_backup(&bundle).expect("import backup");
+        assert!(summary.folders_imported >= 1);
+        assert!(summary.notes_imported >= 1);
+        assert_eq!(summary.attachments_imported, 1);
+
+        let search_imported = dst_db
+            .list_notes(&NoteQuery {
+                search: Some("清水寺".to_string()),
+                ..Default::default()
+            })
+            .expect("search imported");
+        assert_eq!(search_imported.len(), 1);
+        assert_eq!(search_imported[0].id, custom_note.id);
     }
 }

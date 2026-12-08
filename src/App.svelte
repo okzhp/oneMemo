@@ -5,6 +5,7 @@
   import NoteEditor from './lib/components/NoteEditor.svelte';
   import NoteList from './lib/components/NoteList.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
+  import { downloadBackupBundle, downloadNoteAsMarkdown, parseBackupFile } from './lib/export';
   import { applyThemePreference, getSavedTheme, listenThemeStorageSync } from './lib/theme';
   import type { Folder, NavView, Note, ThemePreference } from './lib/types';
 
@@ -263,6 +264,37 @@
     showToast('已删除文件夹（备忘录已保留）');
   }
 
+  async function handleExportBackup(): Promise<void> {
+    try {
+      await flushAllPendingSaves();
+      const bundle = await memoApi.exportBackupJson();
+      downloadBackupBundle(bundle);
+      showToast(`已导出 ${bundle.notes.length} 条备忘录与 ${bundle.folders.length} 个文件夹`);
+    } catch {
+      showToast('导出备份失败，请重试');
+    }
+  }
+
+  async function handleImportBackupFile(file: File): Promise<void> {
+    try {
+      await flushAllPendingSaves();
+      const bundle = await parseBackupFile(file);
+      const summary = await memoApi.importBackupJson(bundle);
+      await refreshAll(true);
+      showToast(
+        `已导入 ${summary.notes_imported} 条备忘录、${summary.folders_imported} 个文件夹`
+      );
+    } catch {
+      showToast('导入失败：请选择有效的 oneMemo JSON 备份文件');
+    }
+  }
+
+  function handleExportActiveMarkdown(): void {
+    if (!activeNote) return;
+    downloadNoteAsMarkdown(activeNote);
+    showToast('已导出当前备忘录为 Markdown');
+  }
+
   function cycleTheme(): void {
     const order: ThemePreference[] = ['system', 'light', 'dark'];
     const next = order[(order.indexOf(theme) + 1) % order.length];
@@ -286,12 +318,24 @@
       theme = nextPref;
     });
 
+    // iOS / Android WKWebView 软键盘弹起视口补偿，避免底部快捷格式栏被遮挡
+    const vv = window.visualViewport;
+    const syncKeyboardOffset = () => {
+      if (!vv) return;
+      const offset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      document.documentElement.style.setProperty('--kb-offset', `${offset}px`);
+    };
+    if (vv) {
+      vv.addEventListener('resize', syncKeyboardOffset);
+      vv.addEventListener('scroll', syncKeyboardOffset);
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         cmdPaletteRef?.open();
-      } else if (e.altKey && e.key.toLowerCase() === 'n') {
+      } else if ((e.altKey || mod) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         void handleCreateNote();
       } else if (mod && e.key.toLowerCase() === 'f') {
@@ -322,6 +366,10 @@
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (vv) {
+        vv.removeEventListener('resize', syncKeyboardOffset);
+        vv.removeEventListener('scroll', syncKeyboardOffset);
+      }
       void flushAllPendingSaves();
     };
   });
@@ -351,6 +399,8 @@
       onCreateFolder={(name) => void handleCreateFolder(name)}
       onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
       onDeleteFolder={(id) => void handleDeleteFolder(id)}
+      onExportBackup={() => void handleExportBackup()}
+      onImportBackupFile={(file) => void handleImportBackupFile(file)}
       onCycleTheme={cycleTheme}
       onCloseMobile={() => (mobileSidebarOpen = false)}
     />
@@ -375,6 +425,8 @@
       onCreateNote={() => void handleCreateNote()}
       onTogglePin={(id) => void handleTogglePin(id)}
       onSoftDelete={(id) => void handleSoftDelete(id)}
+      onRestore={(id) => void handleRestore(id)}
+      onPurge={(id) => void handlePurge(id)}
       onEmptyTrash={() => void handleEmptyTrash()}
       onToggleSidebar={handleToggleSidebar}
       onOpenCommandPalette={() => cmdPaletteRef?.open()}
@@ -403,7 +455,7 @@
     <div
       role="status"
       aria-live="polite"
-      class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
+      class="fixed bottom-16 md:bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-xl border text-xs flex items-center gap-3 shadow-lg max-w-[92vw]"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
       <span class="truncate">{toastMsg}</span>
@@ -426,6 +478,7 @@
   <CommandPalette
     bind:this={cmdPaletteRef}
     notes={allNotes}
+    hasActiveNote={Boolean(activeNote)}
     onSelectNote={(id) => {
       if (activeNoteId && activeNoteId !== id) {
         void flushNoteSave(activeNoteId);
@@ -436,6 +489,8 @@
       void refreshVisible(true);
     }}
     onCreateNote={() => void handleCreateNote()}
+    onExportActiveMarkdown={handleExportActiveMarkdown}
+    onExportBackup={() => void handleExportBackup()}
     onCycleTheme={cycleTheme}
   />
 </div>

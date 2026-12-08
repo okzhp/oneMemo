@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Attachment, Folder, Note, NoteQuery } from './types';
+import type { Attachment, BackupBundle, Folder, ImportSummary, Note, NoteQuery } from './types';
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -397,5 +397,67 @@ export const memoApi = {
     const store = loadFallback();
     delete store.attachments[id];
     saveFallback(store);
+  },
+
+  async exportBackupJson(): Promise<BackupBundle> {
+    if (isTauriRuntime()) {
+      return invoke<BackupBundle>('export_backup_json');
+    }
+    const store = loadFallback();
+    const activeNotes = store.notes.filter((n) => n.deleted_at === null);
+    const activeNoteIds = new Set(activeNotes.map((n) => n.id));
+    return {
+      schema_version: 1,
+      exported_at: Date.now(),
+      folders: store.folders.filter((f) => f.deleted_at === null),
+      notes: activeNotes,
+      attachments: Object.values(store.attachments).filter((a) => activeNoteIds.has(a.note_id)),
+    };
+  },
+
+  async importBackupJson(bundle: BackupBundle): Promise<ImportSummary> {
+    if (isTauriRuntime()) {
+      return invoke<ImportSummary>('import_backup_json', { bundle });
+    }
+    const store = loadFallback();
+    let foldersImported = 0;
+    let notesImported = 0;
+    let attachmentsImported = 0;
+
+    for (const f of bundle.folders) {
+      const idx = store.folders.findIndex((x) => x.id === f.id);
+      if (idx === -1) {
+        store.folders.push({ ...f });
+        foldersImported += 1;
+      } else if (f.updated_at >= store.folders[idx].updated_at) {
+        store.folders[idx] = { ...f };
+        foldersImported += 1;
+      }
+    }
+
+    for (const n of bundle.notes) {
+      const idx = store.notes.findIndex((x) => x.id === n.id);
+      if (idx === -1) {
+        store.notes.push({ ...n });
+        notesImported += 1;
+      } else if (n.updated_at >= store.notes[idx].updated_at) {
+        store.notes[idx] = { ...n };
+        notesImported += 1;
+      }
+    }
+
+    for (const a of bundle.attachments) {
+      if (!store.attachments[a.id]) {
+        store.attachments[a.id] = { ...a };
+        attachmentsImported += 1;
+      }
+    }
+
+    saveFallback(store);
+    return {
+      folders_imported: foldersImported,
+      notes_imported: notesImported,
+      attachments_imported: attachmentsImported,
+    };
   },
 };

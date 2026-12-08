@@ -67,3 +67,21 @@ pub struct SaveAttachmentInput {
     pub width: Option<i64>,
     pub height: Option<i64>,
 }
+
+/// 本地全库备份数据包（用于 JSON 导出与离线迁移导入）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupBundle {
+    pub schema_version: i64,
+    pub exported_at: i64,
+    pub folders: Vec<Folder>,
+    pub notes: Vec<Note>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// 备份导入结果统计
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub folders_imported: usize,
+    pub notes_imported: usize,
+    pub attachments_imported: usize,
+}

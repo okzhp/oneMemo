@@ -71,3 +71,17 @@ export interface NoteMeta {
   urls: string[];
   charCount: number;
 }
+
+export interface BackupBundle {
+  schema_version: number;
+  exported_at: number;
+  folders: Folder[];
+  notes: Note[];
+  attachments: Attachment[];
+}
+
+export interface ImportSummary {
+  folders_imported: number;
+  notes_imported: number;
+  attachments_imported: number;
+}

@@ -4,7 +4,8 @@ use tauri::State;
 
 use crate::db::Database;
 use crate::models::{
-    Attachment, CreateNoteInput, Folder, Note, NoteQuery, SaveAttachmentInput, UpdateNoteInput,
+    Attachment, BackupBundle, CreateNoteInput, Folder, ImportSummary, Note, NoteQuery,
+    SaveAttachmentInput, UpdateNoteInput,
 };
 
 pub struct AppState {
@@ -121,4 +122,17 @@ pub fn get_attachment(
 #[tauri::command]
 pub fn delete_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
     lock_db(&state)?.delete_attachment(&id)
+}
+
+#[tauri::command]
+pub fn export_backup_json(state: State<'_, AppState>) -> Result<BackupBundle, String> {
+    lock_db(&state)?.export_backup()
+}
+
+#[tauri::command]
+pub fn import_backup_json(
+    state: State<'_, AppState>,
+    bundle: BackupBundle,
+) -> Result<ImportSummary, String> {
+    lock_db(&state)?.import_backup(&bundle)
 }
