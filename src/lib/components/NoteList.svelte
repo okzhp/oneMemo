@@ -8,6 +8,8 @@
     activeNav: NavView;
     activeNoteId: string | null;
     searchQuery: string;
+    pinnedOpen: boolean;
+    onTogglePinnedOpen: () => void;
     onSearchChange: (q: string) => void;
     onSelectNote: (id: string) => void;
     onCreateNote: () => void;
@@ -28,6 +30,8 @@
     activeNav,
     activeNoteId,
     searchQuery,
+    pinnedOpen,
+    onTogglePinnedOpen,
     onSearchChange,
     onSelectNote,
     onCreateNote,
@@ -42,20 +46,8 @@
     onToggleSidebar,
   }: Props = $props();
 
-  const PINNED_OPEN_KEY = 'onememo_pinned_open_v1';
-
-  function loadGroupOpen(key: string): boolean {
-    try {
-      const saved = localStorage.getItem(key);
-      return saved === null ? true : saved === '1';
-    } catch {
-      return true;
-    }
-  }
-
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchExpanded = $state(false);
-  let pinnedOpen = $state(loadGroupOpen(PINNED_OPEN_KEY));
 
   // Batch multi-select state
   let batchMode = $state(false);
@@ -287,12 +279,7 @@
   });
 
   function togglePinnedOpen(): void {
-    pinnedOpen = !pinnedOpen;
-    try {
-      localStorage.setItem(PINNED_OPEN_KEY, pinnedOpen ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
+    onTogglePinnedOpen();
   }
 
   function formatRelativeTime(ts: number): string {

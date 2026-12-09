@@ -23,9 +23,12 @@
     SyncStatus,
     SyncUpdatedPayload,
     ThemePreference,
+    UiState,
   } from './lib/types';
 
-  const PANE_WIDTHS_KEY = 'onememo_pane_widths_v1';
+  const UI_STATE_KEY = 'onememo_ui_state_v1';
+  const LEGACY_PANE_WIDTHS_KEY = 'onememo_pane_widths_v1';
+  const LEGACY_PINNED_OPEN_KEY = 'onememo_pinned_open_v1';
   const MIN_SIDEBAR_WIDTH = 170;
   const DEFAULT_SIDEBAR_WIDTH = 224;
   const MIN_LIST_WIDTH = 176;
@@ -40,42 +43,99 @@
     | { kind: 'batch-purge'; noteIds: string[] }
     | { kind: 'empty-trash'; count: number };
 
-  function loadSavedPaneWidths(): { sidebar: number; list: number } {
+  function normalizeThemePref(raw: unknown): ThemePreference {
+    if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
+    return 'system';
+  }
+
+  function sanitizeUiState(raw: Partial<Record<keyof UiState, unknown>>, fallback: UiState): UiState {
+    const sidebar_open = typeof raw.sidebar_open === 'boolean' ? raw.sidebar_open : fallback.sidebar_open;
+    const sidebar_width =
+      typeof raw.sidebar_width === 'number' && Number.isFinite(raw.sidebar_width)
+        ? Math.max(MIN_SIDEBAR_WIDTH, Math.round(raw.sidebar_width))
+        : fallback.sidebar_width;
+    const list_width =
+      typeof raw.list_width === 'number' && Number.isFinite(raw.list_width)
+        ? Math.max(MIN_LIST_WIDTH, Math.round(raw.list_width))
+        : fallback.list_width;
+    const pinned_open = typeof raw.pinned_open === 'boolean' ? raw.pinned_open : fallback.pinned_open;
+    const active_nav =
+      typeof raw.active_nav === 'string' && raw.active_nav.trim().length > 0
+        ? (raw.active_nav.trim() as NavView)
+        : fallback.active_nav;
+    const active_note_id =
+      typeof raw.active_note_id === 'string' &&
+      raw.active_note_id.length > 0 &&
+      !raw.active_note_id.startsWith('draft_')
+        ? raw.active_note_id
+        : null;
+    const theme = raw.theme !== undefined ? normalizeThemePref(raw.theme) : fallback.theme;
+
+    return {
+      sidebar_open,
+      sidebar_width,
+      list_width,
+      pinned_open,
+      active_nav,
+      active_note_id,
+      theme,
+    };
+  }
+
+  function loadInitialUiState(): UiState {
+    const defaults: UiState = {
+      sidebar_open: true,
+      sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+      list_width: DEFAULT_LIST_WIDTH,
+      pinned_open: true,
+      active_nav: 'all',
+      active_note_id: null,
+      theme: getSavedTheme(),
+    };
+
     try {
-      const raw = localStorage.getItem(PANE_WIDTHS_KEY);
+      const raw = localStorage.getItem(UI_STATE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as { sidebar?: unknown; list?: unknown };
-        const sidebar =
-          typeof parsed.sidebar === 'number' && Number.isFinite(parsed.sidebar)
-            ? Math.max(MIN_SIDEBAR_WIDTH, Math.round(parsed.sidebar))
-            : DEFAULT_SIDEBAR_WIDTH;
-        const list =
-          typeof parsed.list === 'number' && Number.isFinite(parsed.list)
-            ? Math.max(MIN_LIST_WIDTH, Math.round(parsed.list))
-            : DEFAULT_LIST_WIDTH;
-        return { sidebar, list };
+        const parsed = JSON.parse(raw) as Partial<Record<keyof UiState, unknown>>;
+        return sanitizeUiState(parsed, defaults);
+      }
+
+      // 兼容旧版分散的 localStorage 键，平滑迁移
+      const legacyWidthsRaw = localStorage.getItem(LEGACY_PANE_WIDTHS_KEY);
+      if (legacyWidthsRaw) {
+        const parsedWidths = JSON.parse(legacyWidthsRaw) as { sidebar?: unknown; list?: unknown };
+        if (typeof parsedWidths.sidebar === 'number' && Number.isFinite(parsedWidths.sidebar)) {
+          defaults.sidebar_width = Math.max(MIN_SIDEBAR_WIDTH, Math.round(parsedWidths.sidebar));
+        }
+        if (typeof parsedWidths.list === 'number' && Number.isFinite(parsedWidths.list)) {
+          defaults.list_width = Math.max(MIN_LIST_WIDTH, Math.round(parsedWidths.list));
+        }
+      }
+      const legacyPinned = localStorage.getItem(LEGACY_PINNED_OPEN_KEY);
+      if (legacyPinned !== null) {
+        defaults.pinned_open = legacyPinned === '1';
       }
     } catch {
       // ignore storage errors
     }
-    return { sidebar: DEFAULT_SIDEBAR_WIDTH, list: DEFAULT_LIST_WIDTH };
+    return defaults;
   }
 
-  function persistPaneWidths(sidebar: number, list: number): void {
+  function writeUiStateToLocalStorage(state: UiState): void {
     try {
-      localStorage.setItem(PANE_WIDTHS_KEY, JSON.stringify({ sidebar, list }));
+      localStorage.setItem(UI_STATE_KEY, JSON.stringify(state));
     } catch {
       // ignore storage errors
     }
   }
 
-  const initialWidths = loadSavedPaneWidths();
+  const initialUiState = loadInitialUiState();
 
   let folders = $state<Folder[]>([]);
   let allNotes = $state<Note[]>([]);
   let visibleNotes = $state<Note[]>([]);
-  let activeNav = $state<NavView>('all');
-  let activeNoteId = $state<string | null>(null);
+  let activeNav = $state<NavView>(initialUiState.active_nav);
+  let activeNoteId = $state<string | null>(initialUiState.active_note_id);
   let searchQuery = $state('');
 
   // 未输入内容的“新建备忘录”仅存在内存草稿态，不落盘；点击别处自动移除
@@ -96,19 +156,25 @@
     });
   }
 
-  // 桌面端三栏可拖拽宽度状态（含最小宽度约束）
-  let sidebarWidth = $state(initialWidths.sidebar);
-  let listWidth = $state(initialWidths.list);
+  // 桌面端三栏可拖拽宽度与折叠状态（含最小宽度约束，跨重启持久化）
+  let sidebarWidth = $state(initialUiState.sidebar_width);
+  let listWidth = $state(initialUiState.list_width);
   let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1080);
   let resizingPane = $state<'sidebar' | 'list' | null>(null);
   let resizeStartX = 0;
   let resizeStartWidth = 0;
   let resizeContainerWidth = 1080;
 
-  let sidebarDesktopOpen = $state(true);
+  let sidebarDesktopOpen = $state(initialUiState.sidebar_open);
+  let pinnedGroupOpen = $state(initialUiState.pinned_open);
   let mobileSidebarOpen = $state(false);
   let mobileStage = $state<'list' | 'editor'>('list');
-  let theme = $state<ThemePreference>(getSavedTheme());
+  let theme = $state<ThemePreference>(initialUiState.theme);
+
+  let uiStateHydrated = $state(false);
+  let uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSavedUiStateJson = '';
+  let lastSavedTheme: ThemePreference = initialUiState.theme;
 
   let toastMsg = $state('');
   let toastActionLabel = $state('');
@@ -230,6 +296,76 @@
     }, durationMs);
   }
 
+  function buildCurrentUiState(): UiState {
+    const persistedNoteId =
+      draftNote && activeNoteId === draftNote.id
+        ? prevNoteIdBeforeDraft && !prevNoteIdBeforeDraft.startsWith('draft_')
+          ? prevNoteIdBeforeDraft
+          : null
+        : activeNoteId && !activeNoteId.startsWith('draft_')
+          ? activeNoteId
+          : null;
+
+    return {
+      sidebar_open: sidebarDesktopOpen,
+      sidebar_width: Math.max(MIN_SIDEBAR_WIDTH, Math.round(sidebarWidth)),
+      list_width: Math.max(MIN_LIST_WIDTH, Math.round(listWidth)),
+      pinned_open: pinnedGroupOpen,
+      active_nav: activeNav,
+      active_note_id: persistedNoteId,
+      theme,
+    };
+  }
+
+  function flushUiStateNow(): void {
+    if (!uiStateHydrated) return;
+    if (uiStateSaveTimer) {
+      clearTimeout(uiStateSaveTimer);
+      uiStateSaveTimer = null;
+    }
+    const snapshot = buildCurrentUiState();
+    const serialized = JSON.stringify(snapshot);
+    writeUiStateToLocalStorage(snapshot);
+    if (serialized === lastSavedUiStateJson) return;
+    lastSavedUiStateJson = serialized;
+    lastSavedTheme = snapshot.theme;
+    void memoApi.saveUiState(snapshot).catch(() => {
+      // ignore local persistence errors
+    });
+  }
+
+  function scheduleUiStatePersist(immediate = false): void {
+    if (!uiStateHydrated) return;
+    const snapshot = buildCurrentUiState();
+    const serialized = JSON.stringify(snapshot);
+    writeUiStateToLocalStorage(snapshot);
+    if (serialized === lastSavedUiStateJson) return;
+
+    if (immediate || snapshot.theme !== lastSavedTheme) {
+      flushUiStateNow();
+      return;
+    }
+
+    if (uiStateSaveTimer) clearTimeout(uiStateSaveTimer);
+    uiStateSaveTimer = setTimeout(() => {
+      uiStateSaveTimer = null;
+      flushUiStateNow();
+    }, 160);
+  }
+
+  $effect(() => {
+    // 追踪所有需要跨重启记住的界面状态
+    void sidebarDesktopOpen;
+    void sidebarWidth;
+    void listWidth;
+    void pinnedGroupOpen;
+    void activeNav;
+    void activeNoteId;
+    void theme;
+    if (!uiStateHydrated) return;
+    scheduleUiStatePersist(false);
+  });
+
   // ---------- Desktop Three-Pane Drag Resizing ----------
 
   function startPaneResize(pane: 'sidebar' | 'list', e: PointerEvent): void {
@@ -273,7 +409,7 @@
     resizingPane = null;
     document.body.style.userSelect = '';
     document.body.style.cursor = '';
-    persistPaneWidths(sidebarWidth, listWidth);
+    flushUiStateNow();
   }
 
   function handleResizerKeyDown(pane: 'sidebar' | 'list', e: KeyboardEvent): void {
@@ -286,19 +422,19 @@
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         sidebarWidth = Math.max(MIN_SIDEBAR_WIDTH, clampedPaneWidths.sidebar - step);
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         sidebarWidth = Math.min(maxSidebar, clampedPaneWidths.sidebar + step);
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'Home') {
         e.preventDefault();
         sidebarWidth = MIN_SIDEBAR_WIDTH;
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'End') {
         e.preventDefault();
         sidebarWidth = maxSidebar;
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       }
     } else {
       const activeSidebar = sidebarInlineVisible ? clampedPaneWidths.sidebar : 0;
@@ -309,19 +445,19 @@
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         listWidth = Math.max(MIN_LIST_WIDTH, clampedPaneWidths.list - step);
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         listWidth = Math.min(maxList, clampedPaneWidths.list + step);
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'Home') {
         e.preventDefault();
         listWidth = MIN_LIST_WIDTH;
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       } else if (e.key === 'End') {
         e.preventDefault();
         listWidth = maxList;
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       }
     }
   }
@@ -549,6 +685,14 @@
 
     folders = nextFolders;
     allNotes = [...activeList, ...trashedList];
+    if (
+      activeNav !== 'all' &&
+      activeNav !== 'pinned' &&
+      activeNav !== 'trash' &&
+      !nextFolders.some((f) => f.id === activeNav)
+    ) {
+      activeNav = 'all';
+    }
     await refreshVisible(preserveSelection);
   }
 
@@ -1077,55 +1221,96 @@
     return true;
   }
 
-  // 收到远端云同步变更时无感刷新列表与当前打开的备忘录（不覆盖正在输入中的本地乐观态）
+  let syncRefreshing = false;
+  let syncRefreshQueued = false;
+
+  // 收到远端云同步变更时无感刷新列表与当前打开的备忘录（原子化单帧提交，不覆盖本地乐观态）
   async function refreshAfterSync(): Promise<void> {
-    const [nextFolders, activeList, trashedList] = await Promise.all([
-      memoApi.listFolders(),
-      memoApi.listNotes({ trashed: false }),
-      memoApi.listNotes({ trashed: true }),
-    ]);
-
-    const mergePending = (list: Note[]) =>
-      list.map((n) => {
-        const pending = pendingSaves.get(n.id);
-        return pending ? { ...n, content: pending.content } : n;
-      });
-
-    folders = nextFolders;
-    allNotes = [...mergePending(activeList), ...mergePending(trashedList)];
-
-    // 若当前选中的文件夹已在其他端删除，平滑回退到全部备忘录
-    if (
-      activeNav !== 'all' &&
-      activeNav !== 'pinned' &&
-      activeNav !== 'trash' &&
-      !nextFolders.some((f) => f.id === activeNav)
-    ) {
-      activeNav = 'all';
+    if (syncRefreshing) {
+      syncRefreshQueued = true;
+      return;
     }
+    syncRefreshing = true;
+    try {
+      const navSnapshot = activeNav;
+      const searchSnapshot = searchQuery;
+      const initialQuery =
+        navSnapshot === 'trash'
+          ? { trashed: true, search: searchSnapshot || undefined }
+          : navSnapshot === 'pinned'
+            ? { trashed: false, pinned_only: true, search: searchSnapshot || undefined }
+            : navSnapshot === 'all'
+              ? { trashed: false, search: searchSnapshot || undefined }
+              : { trashed: false, folder_id: navSnapshot, search: searchSnapshot || undefined };
 
-    const query =
-      activeNav === 'trash'
-        ? { trashed: true, search: searchQuery || undefined }
-        : activeNav === 'pinned'
-          ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
-          : activeNav === 'all'
-            ? { trashed: false, search: searchQuery || undefined }
-            : { trashed: false, folder_id: activeNav, search: searchQuery || undefined };
+      const [nextFolders, activeList, trashedList, queriedVisible] = await Promise.all([
+        memoApi.listFolders(),
+        memoApi.listNotes({ trashed: false }),
+        memoApi.listNotes({ trashed: true }),
+        memoApi.listNotes(initialQuery),
+      ]);
 
-    visibleNotes = mergePending(await memoApi.listNotes(query));
+      const mergePending = (list: Note[]) =>
+        list.map((n) => {
+          const pending = pendingSaves.get(n.id);
+          return pending ? { ...n, content: pending.content } : n;
+        });
 
-    if (activeNoteId && (!draftNote || draftNote.id !== activeNoteId)) {
-      const updatedActive =
-        visibleNotes.find((n) => n.id === activeNoteId) ??
-        allNotes.find((n) => n.id === activeNoteId) ??
-        null;
-      if (updatedActive) {
-        if (!pendingSaves.has(updatedActive.id) && !inflightSaves.has(updatedActive.id)) {
-          noteEditorRef?.syncExternalContent(updatedActive.id, updatedActive.content);
+      let nextNav = activeNav;
+      let nextVisibleRaw = queriedVisible;
+
+      // 若当前选中的文件夹已在其他端删除，平滑回退到全部备忘录
+      if (
+        nextNav !== 'all' &&
+        nextNav !== 'pinned' &&
+        nextNav !== 'trash' &&
+        !nextFolders.some((f) => f.id === nextNav)
+      ) {
+        nextNav = 'all';
+        nextVisibleRaw = searchQuery
+          ? await memoApi.listNotes({ trashed: false, search: searchQuery })
+          : activeList;
+      } else if (nextNav !== navSnapshot || searchQuery !== searchSnapshot) {
+        const latestQuery =
+          nextNav === 'trash'
+            ? { trashed: true, search: searchQuery || undefined }
+            : nextNav === 'pinned'
+              ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
+              : nextNav === 'all'
+                ? { trashed: false, search: searchQuery || undefined }
+                : { trashed: false, folder_id: nextNav, search: searchQuery || undefined };
+        nextVisibleRaw = await memoApi.listNotes(latestQuery);
+      }
+
+      const mergedAll = [...mergePending(activeList), ...mergePending(trashedList)];
+      const mergedVisible = mergePending(nextVisibleRaw);
+
+      // 所有状态在同一微任务内原子更新，避免列表与编辑区出现两帧异步闪烁
+      folders = nextFolders;
+      allNotes = mergedAll;
+      if (activeNav !== nextNav) {
+        activeNav = nextNav;
+      }
+      visibleNotes = mergedVisible;
+
+      if (activeNoteId && (!draftNote || draftNote.id !== activeNoteId)) {
+        const updatedActive =
+          mergedVisible.find((n) => n.id === activeNoteId) ??
+          mergedAll.find((n) => n.id === activeNoteId) ??
+          null;
+        if (updatedActive) {
+          if (!pendingSaves.has(updatedActive.id) && !inflightSaves.has(updatedActive.id)) {
+            noteEditorRef?.syncExternalContent(updatedActive.id, updatedActive.content);
+          }
+        } else {
+          activeNoteId = mergedVisible[0]?.id ?? null;
         }
-      } else {
-        activeNoteId = visibleNotes[0]?.id ?? null;
+      }
+    } finally {
+      syncRefreshing = false;
+      if (syncRefreshQueued) {
+        syncRefreshQueued = false;
+        void refreshAfterSync();
       }
     }
   }
@@ -1133,7 +1318,32 @@
   onMount(() => {
     applyThemePreference(theme);
     viewportWidth = window.innerWidth;
-    void refreshAll(false);
+
+    void (async () => {
+      try {
+        const persisted = await memoApi.getUiState();
+        if (persisted) {
+          const restored = sanitizeUiState(persisted, buildCurrentUiState());
+          sidebarDesktopOpen = restored.sidebar_open;
+          sidebarWidth = restored.sidebar_width;
+          listWidth = restored.list_width;
+          pinnedGroupOpen = restored.pinned_open;
+          activeNav = restored.active_nav;
+          activeNoteId = restored.active_note_id;
+          theme = restored.theme;
+          applyThemePreference(theme);
+          writeUiStateToLocalStorage(restored);
+          lastSavedUiStateJson = JSON.stringify(restored);
+          lastSavedTheme = restored.theme;
+        }
+      } catch {
+        // ignore initial UI state read errors and fall back to localStorage values
+      }
+      await refreshAll(true);
+      uiStateHydrated = true;
+      // 若启动校验修正了失效的文件夹/备忘录或首次从旧版迁移，立即落盘最新有效状态
+      flushUiStateNow();
+    })();
     void memoApi
       .getSyncStatus()
       .then((status) => {
@@ -1276,10 +1486,12 @@
     };
 
     const onBeforeUnload = () => {
+      flushUiStateNow();
       void flushAllPendingSaves();
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        flushUiStateNow();
         void flushAllPendingSaves();
       }
     };
@@ -1318,6 +1530,7 @@
         vv.removeEventListener('resize', syncKeyboardOffset);
         vv.removeEventListener('scroll', syncKeyboardOffset);
       }
+      flushUiStateNow();
       void flushAllPendingSaves();
     };
   });
@@ -1348,7 +1561,7 @@
     canInline={canShowInlineSidebar}
     inlineOpen={sidebarDesktopOpen}
     drawerOpen={mobileSidebarOpen}
-    resizing={resizingPane === 'sidebar'}
+    resizing={resizingPane === 'sidebar' || !uiStateHydrated}
     onSelectNav={handleSelectNav}
     onCreateFolder={(name, color) => void handleCreateFolder(name, color)}
     onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
@@ -1384,7 +1597,7 @@
       onpointercancel={endPaneResize}
       ondblclick={() => {
         sidebarWidth = DEFAULT_SIDEBAR_WIDTH;
-        persistPaneWidths(sidebarWidth, listWidth);
+        flushUiStateNow();
       }}
       onkeydown={(e) => handleResizerKeyDown('sidebar', e)}
     ></div>
@@ -1398,6 +1611,10 @@
       {activeNav}
       {activeNoteId}
       {searchQuery}
+      pinnedOpen={pinnedGroupOpen}
+      onTogglePinnedOpen={() => {
+        pinnedGroupOpen = !pinnedGroupOpen;
+      }}
       onSearchChange={handleSearchChange}
       onSelectNote={(id) => {
         markSkipWindowClickEmptyCheck();
@@ -1450,7 +1667,7 @@
     onpointercancel={endPaneResize}
     ondblclick={() => {
       listWidth = DEFAULT_LIST_WIDTH;
-      persistPaneWidths(sidebarWidth, listWidth);
+      flushUiStateNow();
     }}
     onkeydown={(e) => handleResizerKeyDown('list', e)}
   ></div>
@@ -1464,6 +1681,7 @@
       note={activeNote}
       {folders}
       isTrashView={activeNav === 'trash'}
+      hasSearchQuery={Boolean(searchQuery.trim())}
       onChangeContent={handleChangeContent}
       onEnsureNotePersisted={() => materializeDraftNow(true)}
       onMoveFolder={(id, fId) => void handleMoveFolder(id, fId)}

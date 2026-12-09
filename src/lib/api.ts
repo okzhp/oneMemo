@@ -8,6 +8,7 @@ import type {
   NoteQuery,
   SyncServerHealth,
   SyncStatus,
+  UiState,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -631,5 +632,20 @@ export const memoApi = {
       return invoke<SyncStatus>('sync_now');
     }
     throw new Error('云端同步仅在桌面端或移动端客户端中可用');
+  },
+
+  // ---------- Local UI State Persistence (SQLite app_meta) ----------
+
+  async getUiState(): Promise<UiState | null> {
+    if (isTauriRuntime()) {
+      return invoke<UiState | null>('get_ui_state');
+    }
+    return null;
+  },
+
+  async saveUiState(uiState: UiState): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke<void>('save_ui_state', { uiState });
+    }
   },
 };

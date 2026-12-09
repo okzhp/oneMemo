@@ -55,12 +55,36 @@
   let lastEmittedHtml = '';
   let lastSlashSpan: { endOffset: number; length: number } | null = null;
 
+  function initHtml(node: HTMLDivElement, initialHtml: string) {
+    // 挂载瞬间同步写入 innerHTML，避免新块首帧出现空白或占位符闪烁
+    node.innerHTML = initialHtml;
+    lastSyncedRev = revision;
+    lastEmittedHtml = initialHtml;
+    return {};
+  }
+
   $effect(() => {
     if (!el) return;
-    // 仅在切换笔记/块类型或外部主动同步时刷新 DOM，避免中文输入时光标跳动
+    // 仅在切换笔记/块类型或外部主动同步时刷新 DOM，且内容一致时跳过写入，避免同步闪烁与光标跳动
     const needSync = revision !== lastSyncedRev || (document.activeElement !== el && html !== lastEmittedHtml);
     if (needSync) {
-      el.innerHTML = html;
+      if (el.innerHTML !== html) {
+        const isFocused = document.activeElement === el;
+        const savedCaret = isFocused ? getCaretTextOffset() : null;
+        el.innerHTML = html;
+        if (isFocused && savedCaret !== null) {
+          const totalLen = (el.textContent ?? '').length;
+          const pos = findTextPosition(el, Math.min(savedCaret, totalLen));
+          const sel = window.getSelection();
+          if (pos && sel) {
+            const range = document.createRange();
+            range.setStart(pos.node, pos.offset);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      }
       lastSyncedRev = revision;
       lastEmittedHtml = html;
     }
@@ -518,6 +542,7 @@
 
 <div
   bind:this={el}
+  use:initHtml={html}
   contenteditable={!disabled}
   role="textbox"
   tabindex={disabled ? -1 : 0}

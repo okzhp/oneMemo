@@ -25,7 +25,7 @@ export function resolveEffectiveTheme(pref: ThemePreference): 'light' | 'dark' {
 export function applyThemePreference(pref: ThemePreference): void {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   if (meta) {
-    meta.content = pref === 'system' ? 'light dark' : pref;
+    meta.setAttribute('content', pref === 'system' ? 'light dark' : pref);
   }
 
   try {

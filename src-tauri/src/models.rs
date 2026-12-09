@@ -144,3 +144,27 @@ pub struct RemoteAttachmentMeta {
     pub height: Option<i64>,
     pub created_at: i64,
 }
+
+/// 持久化前端界面与面板状态（写入本地 SQLite app_meta，不参与云同步）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiState {
+    pub sidebar_open: bool,
+    pub sidebar_width: i64,
+    pub list_width: i64,
+    pub pinned_open: bool,
+    pub active_nav: String,
+    pub active_note_id: Option<String>,
+    /// system | light | dark
+    pub theme: String,
+}
+
+/// 桌面端窗口尺寸与位置状态（仅本地持久化，用于重启恢复窗口几何形态）
+#[cfg(any(desktop, test))]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WindowState {
+    pub width: f64,
+    pub height: f64,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub maximized: bool,
+}

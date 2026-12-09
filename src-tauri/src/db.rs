@@ -6,8 +6,10 @@ use uuid::Uuid;
 
 use crate::models::{
     Attachment, BackupBundle, CreateNoteInput, Folder, ImportSummary, Note, NoteQuery,
-    SaveAttachmentInput,
+    SaveAttachmentInput, UiState,
 };
+#[cfg(any(desktop, test))]
+use crate::models::WindowState;
 
 /// 废纸篓自动清理周期：30 天（毫秒）
 const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -216,6 +218,59 @@ impl Database {
             )
             .map_err(|e| format!("failed to persist user_mutated flag: {e}"))?;
         Ok(())
+    }
+
+    fn get_app_meta(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read app_meta '{key}': {e}"))
+    }
+
+    fn set_app_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .map_err(|e| format!("failed to persist app_meta '{key}': {e}"))?;
+        Ok(())
+    }
+
+    /// 读取持久化的前端面板与主题偏好状态
+    pub fn get_ui_state(&self) -> Result<Option<UiState>, String> {
+        let Some(raw) = self.get_app_meta("ui_state")? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<UiState>(&raw).ok())
+    }
+
+    /// 保存前端面板与主题偏好状态至本地 SQLite app_meta
+    pub fn save_ui_state(&self, state: &UiState) -> Result<(), String> {
+        let json = serde_json::to_string(state)
+            .map_err(|e| format!("failed to serialize ui_state: {e}"))?;
+        self.set_app_meta("ui_state", &json)
+    }
+
+    /// 读取桌面端窗口尺寸与位置状态
+    #[cfg(any(desktop, test))]
+    pub fn get_window_state(&self) -> Result<Option<WindowState>, String> {
+        let Some(raw) = self.get_app_meta("window_state")? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<WindowState>(&raw).ok())
+    }
+
+    /// 保存桌面端窗口尺寸与位置状态
+    #[cfg(any(desktop, test))]
+    pub fn save_window_state(&self, state: &WindowState) -> Result<(), String> {
+        let json = serde_json::to_string(state)
+            .map_err(|e| format!("failed to serialize window_state: {e}"))?;
+        self.set_app_meta("window_state", &json)
     }
 
     /// 将本地实体变更写入 sync_outbox（合并去重：保留首次修改前的 base_version 用于准确冲突检测）
@@ -1490,5 +1545,34 @@ mod tests {
             .expect("search imported");
         assert_eq!(search_imported.len(), 1);
         assert_eq!(search_imported[0].id, custom_note.id);
+    }
+
+    #[test]
+    fn test_ui_and_window_state_persistence() {
+        let db = Database::open_in_memory().expect("open db");
+        assert!(db.get_ui_state().expect("empty ui state").is_none());
+        assert!(db.get_window_state().expect("empty window state").is_none());
+
+        let ui = UiState {
+            sidebar_open: false,
+            sidebar_width: 210,
+            list_width: 312,
+            pinned_open: false,
+            active_nav: "trash".to_string(),
+            active_note_id: Some("note-123".to_string()),
+            theme: "dark".to_string(),
+        };
+        db.save_ui_state(&ui).expect("save ui state");
+        assert_eq!(db.get_ui_state().expect("load ui state"), Some(ui));
+
+        let win = WindowState {
+            width: 1280.0,
+            height: 820.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: false,
+        };
+        db.save_window_state(&win).expect("save window state");
+        assert_eq!(db.get_window_state().expect("load window state"), Some(win));
     }
 }

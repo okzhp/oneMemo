@@ -39,6 +39,7 @@
     note: Note | null;
     folders: Folder[];
     isTrashView?: boolean;
+    hasSearchQuery?: boolean;
     onChangeContent: (noteId: string, content: string) => void;
     onEnsureNotePersisted?: () => Promise<string | null>;
     onMoveFolder: (noteId: string, folderId: string | null) => void;
@@ -55,6 +56,7 @@
     note,
     folders,
     isTrashView = false,
+    hasSearchQuery = false,
     onChangeContent,
     onEnsureNotePersisted,
     onMoveFolder,
@@ -174,16 +176,130 @@
     }
   }
 
+  function blockContentSignature(blk: EditorBlock): string {
+    if (blk.type === 'code') {
+      return `code:${blk.language}\u0000${blk.code}`;
+    }
+    if (blk.type === 'image') {
+      return `image:${blk.src}\u0000${blk.alt}\u0000${blk.size}`;
+    }
+    if (blk.type === 'table') {
+      return `table:${JSON.stringify(blk.rows)}`;
+    }
+    return `${blk.type}:${blk.checked ? '1' : '0'}\u0000${blk.html}`;
+  }
+
+  /**
+   * 外部同步更新时按内容与位置复用已有 block.id，避免 {#each (block.id)} 整篇销毁重建导致的闪烁、图片重载与滚动跳动
+   */
+  function reconcileExternalBlocks(prev: EditorBlock[], next: EditorBlock[]): EditorBlock[] {
+    if (prev.length === 0 || next.length === 0) return next;
+
+    const result: Array<EditorBlock | null> = new Array(next.length).fill(null);
+    const usedPrev = new Set<number>();
+
+    // 1. 复完全相同的前缀块（保持对象引用不变）
+    let prefix = 0;
+    while (
+      prefix < prev.length &&
+      prefix < next.length &&
+      blockContentSignature(prev[prefix]) === blockContentSignature(next[prefix])
+    ) {
+      result[prefix] = prev[prefix];
+      usedPrev.add(prefix);
+      prefix += 1;
+    }
+
+    // 2. 复用完全相同的后缀块（在中部插入/编辑时不动下方 DOM）
+    let prevTail = prev.length - 1;
+    let nextTail = next.length - 1;
+    while (
+      prevTail >= prefix &&
+      nextTail >= prefix &&
+      blockContentSignature(prev[prevTail]) === blockContentSignature(next[nextTail])
+    ) {
+      result[nextTail] = prev[prevTail];
+      usedPrev.add(prevTail);
+      prevTail -= 1;
+      nextTail -= 1;
+    }
+
+    // 3. 中间差异区：优先按完整内容签名（或图片 src）复用，保证图片块与未改动块零重建
+    const prevBySig = new Map<string, number[]>();
+    const prevImagesBySrc = new Map<string, number[]>();
+    for (let i = prefix; i <= prevTail; i += 1) {
+      const sig = blockContentSignature(prev[i]);
+      const bucket = prevBySig.get(sig);
+      if (bucket) bucket.push(i);
+      else prevBySig.set(sig, [i]);
+
+      const blk = prev[i];
+      if (blk.type === 'image') {
+        const imgBucket = prevImagesBySrc.get(blk.src);
+        if (imgBucket) imgBucket.push(i);
+        else prevImagesBySrc.set(blk.src, [i]);
+      }
+    }
+
+    for (let j = prefix; j <= nextTail; j += 1) {
+      const candidate = next[j];
+      const sig = blockContentSignature(candidate);
+      const exactIdx = prevBySig.get(sig)?.find((idx) => !usedPrev.has(idx));
+      if (exactIdx !== undefined) {
+        result[j] = prev[exactIdx];
+        usedPrev.add(exactIdx);
+        continue;
+      }
+      if (candidate.type === 'image') {
+        const imgIdx = prevImagesBySrc.get(candidate.src)?.find((idx) => !usedPrev.has(idx));
+        if (imgIdx !== undefined) {
+          result[j] = { ...candidate, id: prev[imgIdx].id };
+          usedPrev.add(imgIdx);
+        }
+      }
+    }
+
+    // 4. 其余被原地编辑的块：若同位置（或剩余池中）类型一致，复用原 block.id 实现原地无感更新
+    const remainingByType = new Map<string, number[]>();
+    for (let i = prefix; i <= prevTail; i += 1) {
+      if (usedPrev.has(i)) continue;
+      const t = prev[i].type;
+      const bucket = remainingByType.get(t);
+      if (bucket) bucket.push(i);
+      else remainingByType.set(t, [i]);
+    }
+
+    for (let j = prefix; j <= nextTail; j += 1) {
+      if (result[j]) continue;
+      const candidate = next[j];
+      const samePosIdx = j <= prevTail && !usedPrev.has(j) && prev[j].type === candidate.type ? j : undefined;
+      const reuseIdx =
+        samePosIdx ?? remainingByType.get(candidate.type)?.find((idx) => !usedPrev.has(idx));
+      if (reuseIdx !== undefined) {
+        result[j] = { ...candidate, id: prev[reuseIdx].id };
+        usedPrev.add(reuseIdx);
+      } else {
+        result[j] = candidate;
+      }
+    }
+
+    return result.map((b, idx) => b ?? next[idx]);
+  }
+
   export function syncExternalContent(noteId: string, content: string): void {
     if (loadedNoteId !== noteId) return;
-    const nextBlocks = markdownToBlocks(content);
-    const nextMd = blocksToMarkdown(nextBlocks);
+    const parsedBlocks = markdownToBlocks(content);
+    const nextMd = blocksToMarkdown(parsedBlocks);
     if (nextMd === currentMarkdown) return;
-    blocks = nextBlocks;
+
+    const reconciled = reconcileExternalBlocks(blocks, parsedBlocks);
+    blocks = reconciled;
     currentMarkdown = nextMd;
     domRevision += 1;
-    selectedRange = null;
-    hydrateImages(nextBlocks);
+    if (selectedRange && selectedRange.end >= reconciled.length) {
+      selectedRange = null;
+    }
+    hydrateImages(reconciled);
   }
 
   export function focusTitle(): void {
@@ -2139,9 +2255,9 @@
     }}
   />
 
-  <!-- Top Editor Toolbar (Apple Notes Restrained Aesthetic) -->
+  <!-- Top Editor Toolbar (Apple Notes Restrained Aesthetic; hidden on desktop when no note selected) -->
   <header
-    class="min-h-12 px-3 sm:px-4 flex items-center justify-between gap-2 border-b shrink-0 relative"
+    class="{note ? 'flex' : 'flex min-[560px]:hidden'} min-h-12 px-3 sm:px-4 items-center justify-between gap-2 border-b shrink-0 relative"
     style="border-color: var(--m-border);"
   >
     <div class="flex items-center gap-2 min-w-0">
@@ -2747,8 +2863,40 @@
     }}
   >
     {#if !note}
-      {#if !isTrashView}
-        <div class="h-full flex flex-col items-center justify-center text-center py-16">
+      {#if isTrashView}
+        <div class="h-full flex flex-col items-center justify-center text-center px-6 py-16 select-none">
+          <div
+            class="w-14 h-14 rounded-2xl border flex items-center justify-center mb-4"
+            style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-muted);"
+          >
+            <svg
+              aria-hidden="true"
+              width="24"
+              height="24"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+              <path d="M10 11v6M14 11v6" />
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+            </svg>
+          </div>
+          <p class="text-[15px] font-medium mb-1.5 tracking-tight opacity-85">
+            {hasSearchQuery ? '未找到匹配的已删除备忘录' : '最近删除为空'}
+          </p>
+          <p class="text-[13px] leading-relaxed max-w-[260px]" style="color: var(--m-muted);">
+            {hasSearchQuery
+              ? '尝试更换关键词或清除搜索条件'
+              : '删除的备忘录会在此保留 30 天，到期后自动永久清理'}
+          </p>
+        </div>
+      {:else}
+        <div class="h-full flex flex-col items-center justify-center text-center py-16 select-none">
           <div
             class="w-14 h-14 rounded-2xl flex items-center justify-center mb-3"
             style="background: var(--m-hover); color: var(--m-muted);"

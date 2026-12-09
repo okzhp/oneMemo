@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager, State};
 use crate::db::Database;
 use crate::models::{
     Attachment, BackupBundle, CreateNoteInput, Folder, ImportSummary, Note, NoteQuery,
-    SaveAttachmentInput, SyncStatus, UpdateNoteInput,
+    SaveAttachmentInput, SyncStatus, UiState, UpdateNoteInput,
 };
 use crate::sync::SyncEngine;
 
@@ -271,6 +271,16 @@ pub async fn sync_logout(state: State<'_, AppState>) -> Result<SyncStatus, Strin
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncStatus, String> {
     state.sync.sync_now().await
+}
+
+#[tauri::command]
+pub fn get_ui_state(state: State<'_, AppState>) -> Result<Option<UiState>, String> {
+    lock_db(&state)?.get_ui_state()
+}
+
+#[tauri::command]
+pub fn save_ui_state(state: State<'_, AppState>, ui_state: UiState) -> Result<(), String> {
+    lock_db(&state)?.save_ui_state(&ui_state)
 }
 
 // ---------------- File Export ----------------

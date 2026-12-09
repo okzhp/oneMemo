@@ -151,6 +151,7 @@
     try {
       const next = await memoApi.syncLogout();
       onStatusChange(next);
+      close();
       onNotify('已退出云端同步（本地备忘录已完整保留）');
     } catch (err) {
       formError = err instanceof Error ? err.message : String(err || '退出登录失败');

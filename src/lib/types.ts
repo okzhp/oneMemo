@@ -123,3 +123,13 @@ export interface SyncUpdatedPayload {
   pulled_notes: number;
   conflicts: number;
 }
+
+export interface UiState {
+  sidebar_open: boolean;
+  sidebar_width: number;
+  list_width: number;
+  pinned_open: boolean;
+  active_nav: NavView;
+  active_note_id: string | null;
+  theme: ThemePreference;
+}
