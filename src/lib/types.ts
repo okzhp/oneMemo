@@ -77,7 +77,6 @@ export interface NoteMeta {
   hasTable: boolean;
   hasImage: boolean;
   hasCode: boolean;
-  urls: string[];
   charCount: number;
 }
 

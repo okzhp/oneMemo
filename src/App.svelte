@@ -2,7 +2,9 @@
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount, tick } from 'svelte';
   import { memoApi } from './lib/api';
+  import AboutDialog from './lib/components/AboutDialog.svelte';
   import CommandPalette from './lib/components/CommandPalette.svelte';
+  import MobileFolderManagerDialog from './lib/components/MobileFolderManagerDialog.svelte';
   import NoteEditor from './lib/components/NoteEditor.svelte';
   import NoteList from './lib/components/NoteList.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
@@ -137,6 +139,7 @@
   let activeNav = $state<NavView>(initialUiState.active_nav);
   let activeNoteId = $state<string | null>(initialUiState.active_note_id);
   let searchQuery = $state('');
+  let appliedSearchQuery = $state('');
 
   // 未输入内容的“新建备忘录”仅存在内存草稿态，不落盘；点击别处自动移除
   let draftNote = $state<Note | null>(null);
@@ -169,7 +172,66 @@
   let pinnedGroupOpen = $state(initialUiState.pinned_open);
   let mobileSidebarOpen = $state(false);
   let mobileStage = $state<'list' | 'editor'>('list');
+  let mobileEditorEntry = $state<'none' | 'slide' | 'radial'>('none');
+  let mobileCreateReveal = $state<{
+    x: number;
+    y: number;
+    startR: number;
+    endR: number;
+  } | null>(null);
+  let mobileCreateRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFocusTitleAfterReveal = false;
   let theme = $state<ThemePreference>(initialUiState.theme);
+
+  function cancelMobileCreateReveal(): void {
+    if (mobileCreateRevealTimer) {
+      clearTimeout(mobileCreateRevealTimer);
+      mobileCreateRevealTimer = null;
+    }
+    pendingFocusTitleAfterReveal = false;
+    mobileCreateReveal = null;
+    if (mobileEditorEntry === 'radial') {
+      mobileEditorEntry = 'none';
+    }
+  }
+
+  function finishMobileCreateReveal(): void {
+    if (mobileCreateRevealTimer) {
+      clearTimeout(mobileCreateRevealTimer);
+      mobileCreateRevealTimer = null;
+    }
+    const shouldFocus = pendingFocusTitleAfterReveal;
+    pendingFocusTitleAfterReveal = false;
+    mobileCreateReveal = null;
+    mobileEditorEntry = 'none';
+    if (shouldFocus && mobileStage === 'editor') {
+      void tick().then(() => {
+        noteEditorRef?.focusTitle();
+      });
+    }
+  }
+
+  function startMobileCreateReveal(origin?: { x: number; y: number; radius?: number }): boolean {
+    cancelMobileCreateReveal();
+    if (!origin || viewportWidth >= MOBILE_BREAKPOINT || mobileStage !== 'list') return false;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
+
+    const shellRect = shellEl?.getBoundingClientRect();
+    const x = Math.round(origin.x - (shellRect?.left ?? 0));
+    const y = Math.round(origin.y - (shellRect?.top ?? 0));
+    const w = shellRect?.width ?? window.innerWidth;
+    const h = shellRect?.height ?? window.innerHeight;
+    const startR = Math.max(18, Math.round(origin.radius ?? 28));
+    const endR = Math.ceil(Math.hypot(Math.max(x, w - x), Math.max(y, h - y))) + 12;
+
+    mobileEditorEntry = 'radial';
+    pendingFocusTitleAfterReveal = true;
+    mobileCreateReveal = { x, y, startR, endR };
+    mobileCreateRevealTimer = setTimeout(() => {
+      finishMobileCreateReveal();
+    }, 430);
+    return true;
+  }
 
   let uiStateHydrated = $state(false);
   let uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -216,6 +278,8 @@
   >(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
   let syncDialogRef = $state<{ open: () => void; close: () => void } | undefined>(undefined);
+  let mobileFolderMgrRef = $state<{ open: () => void; close: () => void } | undefined>(undefined);
+  let aboutDialogRef = $state<{ open: () => void; close: () => void } | undefined>(undefined);
   let lastRootBackAt = 0;
 
   let syncStatus = $state<SyncStatus>({
@@ -267,9 +331,6 @@
   });
 
   const allCount = $derived(allNotes.filter((n) => n.deleted_at === null).length);
-  const uncategorizedCount = $derived(
-    allNotes.filter((n) => n.deleted_at === null && n.folder_id === null).length
-  );
   const trashCount = $derived(allNotes.filter((n) => n.deleted_at !== null).length);
 
   const folderCounts = $derived.by(() => {
@@ -702,18 +763,20 @@
 
   async function refreshVisible(preserveSelection = true): Promise<void> {
     await flushAllPendingSaves();
+    const searchSnap = searchQuery;
     const query =
       activeNav === 'trash'
-        ? { trashed: true, search: searchQuery || undefined }
+        ? { trashed: true, search: searchSnap || undefined }
         : activeNav === 'pinned'
-          ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
+          ? { trashed: false, pinned_only: true, search: searchSnap || undefined }
           : activeNav === 'all' || activeNav === 'uncategorized'
-            ? { trashed: false, search: searchQuery || undefined }
-            : { trashed: false, folder_id: activeNav, search: searchQuery || undefined };
+            ? { trashed: false, search: searchSnap || undefined }
+            : { trashed: false, folder_id: activeNav, search: searchSnap || undefined };
 
     const fetched = await memoApi.listNotes(query);
     visibleNotes =
       activeNav === 'uncategorized' ? fetched.filter((n) => n.folder_id === null) : fetched;
+    appliedSearchQuery = searchSnap;
     if (!preserveSelection || !visibleNotes.some((n) => n.id === activeNoteId)) {
       activeNoteId = visibleNotes[0]?.id ?? null;
     }
@@ -721,6 +784,8 @@
 
   function handleSelectNav(nav: NavView): void {
     markSkipWindowClickEmptyCheck();
+    cancelMobileCreateReveal();
+    mobileEditorEntry = 'none';
     activeNav = nav;
     mobileSidebarOpen = false;
     mobileStage = 'list';
@@ -743,13 +808,21 @@
     }, 90);
   }
 
-  async function handleCreateNote(): Promise<void> {
+  async function handleCreateNote(origin?: {
+    x: number;
+    y: number;
+    radius?: number;
+  }): Promise<void> {
     // 若当前已有空新建草稿，直接聚焦标题，避免重复生成空草稿
     if (draftNote) {
       if (isNoteContentEmpty(draftNote.content)) {
+        const revealed = startMobileCreateReveal(origin);
+        if (!revealed) mobileEditorEntry = 'slide';
         mobileStage = 'editor';
         await tick();
-        noteEditorRef?.focusTitle();
+        if (!revealed) {
+          noteEditorRef?.focusTitle();
+        }
         return;
       }
       await materializeDraftNow();
@@ -786,11 +859,15 @@
       deleted_at: null,
     };
 
+    const revealed = startMobileCreateReveal(origin);
+    if (!revealed) mobileEditorEntry = 'slide';
     draftNote = draft;
     activeNoteId = draft.id;
     mobileStage = 'editor';
     await tick();
-    noteEditorRef?.focusTitle();
+    if (!revealed) {
+      noteEditorRef?.focusTitle();
+    }
   }
 
   function handleChangeContent(noteId: string, content: string): void {
@@ -1051,12 +1128,18 @@
     }
   }
 
-  async function handleCreateFolder(name: string, color: string | null): Promise<void> {
+  async function handleCreateFolder(
+    name: string,
+    color: string | null,
+    switchToCreated = true
+  ): Promise<void> {
     try {
       const created = await memoApi.createFolder(name, color);
-      activeNav = created.id;
+      if (switchToCreated) {
+        activeNav = created.id;
+      }
       mobileSidebarOpen = false;
-      await refreshAll(false);
+      await refreshAll(!switchToCreated);
       showToast(`已创建文件夹「${created.name}」`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err || '创建文件夹失败'));
@@ -1183,6 +1266,8 @@
   }
 
   function leaveMobileEditor(): void {
+    cancelMobileCreateReveal();
+    mobileEditorEntry = 'none';
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -1202,9 +1287,10 @@
 
   // Android 边缘滑动 / 返回键与移动端返回手势统一调度，返回 true 表示已消费不退出应用
   function handleBackNavigation(): boolean {
-    const openDialog = document.querySelector<HTMLDialogElement>('dialog[open]');
-    if (openDialog) {
-      openDialog.close();
+    const openDialogs = document.querySelectorAll<HTMLDialogElement>('dialog[open]');
+    const topDialog = openDialogs.item(openDialogs.length - 1);
+    if (topDialog) {
+      topDialog.close();
       lastRootBackAt = 0;
       return true;
     }
@@ -1449,6 +1535,9 @@
 
     const onWindowResize = () => {
       viewportWidth = window.innerWidth;
+      if (viewportWidth >= MOBILE_BREAKPOINT && mobileCreateReveal) {
+        cancelMobileCreateReveal();
+      }
       if (viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH && mobileSidebarOpen) {
         mobileSidebarOpen = false;
       }
@@ -1621,6 +1710,10 @@
       mobileSidebarOpen = false;
       syncDialogRef?.open();
     }}
+    onOpenAbout={() => {
+      mobileSidebarOpen = false;
+      aboutDialogRef?.open();
+    }}
     onCycleTheme={cycleTheme}
     onCloseMobile={() => (mobileSidebarOpen = false)}
   />
@@ -1651,17 +1744,25 @@
     ></div>
   {/if}
 
-  <div class="{mobileStage === 'list' ? 'flex mobile-stage-list' : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0">
+  <div
+    class="{mobileStage === 'list'
+      ? 'flex mobile-stage-list'
+      : mobileCreateReveal
+        ? 'flex pointer-events-none min-[560px]:pointer-events-auto'
+        : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0"
+  >
     <NoteList
       bind:this={noteListRef}
       notes={displayedNotes}
       {folders}
       {activeNav}
-      {allCount}
-      {uncategorizedCount}
-      {folderCounts}
+      isMobile={viewportWidth < MOBILE_BREAKPOINT}
+      {trashCount}
+      {theme}
+      {syncStatus}
       {activeNoteId}
       {searchQuery}
+      {appliedSearchQuery}
       pinnedOpen={pinnedGroupOpen}
       onTogglePinnedOpen={() => {
         pinnedGroupOpen = !pinnedGroupOpen;
@@ -1685,9 +1786,10 @@
           }
         }
         activeNoteId = id;
+        mobileEditorEntry = 'slide';
         mobileStage = 'editor';
       }}
-      onCreateNote={() => void handleCreateNote()}
+      onCreateNote={(origin) => void handleCreateNote(origin)}
       onTogglePin={(id) => void handleTogglePin(id)}
       onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
@@ -1698,6 +1800,12 @@
       onBatchPurge={(ids) => void requestBatchPurge(ids)}
       onEmptyTrash={() => void requestEmptyTrash()}
       onToggleSidebar={handleToggleSidebar}
+      onExportBackup={() => void handleExportBackup()}
+      onImportBackupFile={(file) => void handleImportBackupFile(file)}
+      onCycleTheme={cycleTheme}
+      onOpenSyncDialog={() => syncDialogRef?.open()}
+      onOpenFolderManager={() => mobileFolderMgrRef?.open()}
+      onOpenAbout={() => aboutDialogRef?.open()}
     />
   </div>
 
@@ -1727,7 +1835,23 @@
 
   <div
     bind:this={editorWrapEl}
-    class="{mobileStage === 'editor' ? 'flex mobile-stage-editor' : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
+    class="{mobileCreateReveal
+      ? 'flex mobile-create-radial-overlay'
+      : mobileStage === 'editor'
+        ? mobileEditorEntry === 'slide'
+          ? 'flex mobile-stage-editor'
+          : 'flex'
+        : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
+    style={mobileCreateReveal
+      ? `--reveal-x: ${mobileCreateReveal.x}px; --reveal-y: ${mobileCreateReveal.y}px; --reveal-start-r: ${mobileCreateReveal.startR}px; --reveal-end-r: ${mobileCreateReveal.endR}px;`
+      : undefined}
+    onanimationend={(e) => {
+      if (e.target === e.currentTarget && e.animationName === 'mobile-create-radial-reveal') {
+        finishMobileCreateReveal();
+      } else if (e.target === e.currentTarget && e.animationName === 'mobile-enter-editor') {
+        mobileEditorEntry = 'none';
+      }
+    }}
   >
     <NoteEditor
       bind:this={noteEditorRef}
@@ -1893,5 +2017,21 @@
     onStatusChange={(next) => (syncStatus = next)}
     onSyncedRefresh={refreshAfterSync}
     onNotify={(msg) => showToast(msg)}
+  />
+
+  <MobileFolderManagerDialog
+    bind:this={mobileFolderMgrRef}
+    {folders}
+    {folderCounts}
+    onCreateFolder={(name, color) => void handleCreateFolder(name, color, false)}
+    onRenameFolder={(id, name) => void handleRenameFolder(id, name)}
+    onUpdateFolderColor={(id, color) => void handleUpdateFolderColor(id, color)}
+    onDeleteFolder={(id) => void handleDeleteFolder(id)}
+  />
+
+  <AboutDialog
+    bind:this={aboutDialogRef}
+    noteCount={allCount}
+    folderCount={folders.length}
   />
 </div>

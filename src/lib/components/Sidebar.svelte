@@ -25,6 +25,7 @@
     onExportBackup: () => void;
     onImportBackupFile: (file: File) => void;
     onOpenSyncDialog: () => void;
+    onOpenAbout: () => void;
     onCycleTheme: (origin?: { x: number; y: number }) => void;
     onCloseMobile: () => void;
   }
@@ -49,6 +50,7 @@
     onExportBackup,
     onImportBackupFile,
     onOpenSyncDialog,
+    onOpenAbout,
     onCycleTheme,
     onCloseMobile,
   }: Props = $props();
@@ -750,73 +752,15 @@
     </button>
   </div>
 
-  <!-- Bottom Utility Bar: Backup Export/Import (Left) & Trash (Right) -->
+  <!-- Bottom Utility Bar: Sync / Export / Import / Trash (Left) & About (Right) -->
   <div
     role="group"
-    aria-label="数据备份与最近删除"
-    class="px-3 py-2 border-t flex items-center justify-between gap-2 shrink-0"
+    aria-label="同步、数据备份、最近删除与关于"
+    class="sidebar-utility-bar relative z-10 px-2 py-2 border-t flex items-center justify-between gap-1 shrink-0"
     style="border-color: var(--m-border);"
     onpointerleave={() => (backupTooltipDismissed = false)}
   >
-    <div class="flex items-center gap-1.5">
-      <div
-        class="relative icon-tooltip-group"
-        class:tooltip-dismissed={backupTooltipDismissed}
-      >
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
-          style="color: var(--m-muted);"
-          aria-label="导出备份"
-          onkeydown={(e) => {
-            if (e.key === 'Escape') backupTooltipDismissed = true;
-          }}
-          onclick={onExportBackup}
-        >
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
-        </button>
-        <span
-          aria-hidden="true"
-          class="icon-hover-tooltip absolute bottom-full left-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
-          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
-        >
-          导出备份
-        </span>
-      </div>
-
-      <div
-        class="relative icon-tooltip-group"
-        class:tooltip-dismissed={backupTooltipDismissed}
-      >
-        <button
-          type="button"
-          class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
-          style="color: var(--m-muted);"
-          aria-label="导入备份"
-          onkeydown={(e) => {
-            if (e.key === 'Escape') backupTooltipDismissed = true;
-          }}
-          onclick={() => backupFileInput?.click()}
-        >
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="17 8 12 3 7 8" />
-            <line x1="12" y1="3" x2="12" y2="15" />
-          </svg>
-        </button>
-        <span
-          aria-hidden="true"
-          class="icon-hover-tooltip absolute bottom-full left-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
-          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
-        >
-          导入备份
-        </span>
-      </div>
-
+    <div class="sidebar-utility-left flex items-center gap-1">
       <!-- Cloud Sync Status Trigger (Desktop; mobile uses explicit sync status card above) -->
       <div
         class="hidden min-[560px]:block relative icon-tooltip-group"
@@ -824,7 +768,7 @@
       >
         <button
           type="button"
-          class="touch-btn relative flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          class="touch-btn sidebar-utility-btn relative flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
           style="color: {syncStatus.state === 'syncing' ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label={syncTip}
           onkeydown={(e) => {
@@ -856,10 +800,99 @@
         </button>
         <span
           aria-hidden="true"
-          class="icon-hover-tooltip absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          class="icon-hover-tooltip absolute bottom-full left-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
           style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
         >
           {syncTip}
+        </span>
+      </div>
+
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="color: var(--m-muted);"
+          aria-label="导出备份"
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={onExportBackup}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-0 min-[560px]:left-1/2 min-[560px]:-translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          导出备份
+        </span>
+      </div>
+
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="color: var(--m-muted);"
+          aria-label="导入备份"
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={() => backupFileInput?.click()}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          导入备份
+        </span>
+      </div>
+
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          aria-label="最近删除{trashCount > 0 ? `（${trashCount}）` : ''}"
+          aria-pressed={activeNav === 'trash'}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={() => onSelectNav('trash')}
+        >
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6" />
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+            <path d="M10 11v6M14 11v6" />
+            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+          </svg>
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          最近删除{trashCount > 0 ? ` (${trashCount})` : ''}
         </span>
       </div>
 
@@ -908,20 +941,18 @@
     >
       <button
         type="button"
-        class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
-        style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-accent)' : 'var(--m-muted)'};"
-        aria-label="最近删除{trashCount > 0 ? `（${trashCount}）` : ''}"
-        aria-pressed={activeNav === 'trash'}
+        class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        style="color: var(--m-muted);"
+        aria-label="关于"
         onkeydown={(e) => {
           if (e.key === 'Escape') backupTooltipDismissed = true;
         }}
-        onclick={() => onSelectNav('trash')}
+        onclick={onOpenAbout}
       >
         <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="3 6 5 6 21 6" />
-          <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-          <path d="M10 11v6M14 11v6" />
-          <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+          <circle cx="12" cy="12" r="9" />
+          <line x1="12" y1="16" x2="12" y2="12" />
+          <line x1="12" y1="8" x2="12.01" y2="8" />
         </svg>
       </button>
       <span
@@ -929,7 +960,7 @@
         class="icon-hover-tooltip absolute bottom-full right-0 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
         style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
       >
-        最近删除{trashCount > 0 ? ` (${trashCount})` : ''}
+        关于
       </span>
     </div>
   </div>

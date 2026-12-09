@@ -1,0 +1,11 @@
+*
+!sync-protocol/
+!sync-protocol/**
+!sync-server/
+!sync-server/**
+sync-server/target/
+sync-server/data/
+sync-server/.env
+**/*.apk
+**/*.tar
+**/*.tar.gz

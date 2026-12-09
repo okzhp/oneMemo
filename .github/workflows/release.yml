@@ -1,0 +1,244 @@
+name: Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '可选：发布到 GitHub Release 的标签名（如 v0.1.3；留空则仅保留 Actions 构建产物）'
+        required: false
+        default: ''
+      draft:
+        description: '作为草稿发布（Draft Release）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle_glob: 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundle_glob: 'src-tauri/target/aarch64-apple-darwin/release/bundle'
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundle_glob: 'src-tauri/target/x86_64-apple-darwin/release/bundle'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: desktop-${{ matrix.label }}
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check frontend
+        run: pnpm check
+
+      - name: Build Tauri desktop bundle
+        run: pnpm tauri build --target ${{ matrix.target }}
+
+      - name: Collect desktop artifacts
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            find "${{ matrix.bundle_glob }}/nsis" -maxdepth 1 -name '*.exe' -exec cp {} release-assets/ \; 2>/dev/null || true
+            find "${{ matrix.bundle_glob }}/msi" -maxdepth 1 -name '*.msi' -exec cp {} release-assets/ \; 2>/dev/null || true
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            find "${{ matrix.bundle_glob }}/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; 2>/dev/null || true
+          fi
+          ls -lh release-assets
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (arm64-v8a APK)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK & NDK
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-aarch64
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('src-tauri/gen/android/**/*.gradle*', 'src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure gradlew LF line endings and executable bit
+        shell: bash
+        run: |
+          sed -i 's/\r$//' src-tauri/gen/android/gradlew
+          chmod +x src-tauri/gen/android/gradlew
+
+      - name: Build Android arm64-v8a release APK
+        run: pnpm tauri android build --apk --target aarch64
+
+      - name: Align and sign APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APP_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          OUT_DIR="src-tauri/gen/android/app/build/outputs/apk/universal/release"
+          UNSIGNED_APK="$OUT_DIR/app-universal-release-unsigned.apk"
+          ALIGNED_APK="$RUNNER_TEMP/app-aligned.apk"
+          KEYSTORE_PATH="$RUNNER_TEMP/onememo-release.jks"
+          mkdir -p release-assets
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KS_ALIAS="${ANDROID_KEY_ALIAS:-onememo}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64-signed.apk"
+          else
+            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64 Secret，将使用临时密钥签名（无法与本地旧包直接覆盖升级）。建议按文档配置 Android 签名 Secrets。"
+            KS_PASS="onememo-adhoc-123"
+            KS_ALIAS="onememo"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore "$KEYSTORE_PATH" -storetype PKCS12 \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -dname "CN=oneMemo, OU=Mobile, O=oneMemo, L=CN, ST=CN, C=CN"
+            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64-adhoc-signed.apk"
+          fi
+
+          "$BT/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BT/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          "$BT/apksigner" verify --verbose "$SIGNED_APK"
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+          ls -lh release-assets
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: release-assets/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag_name != ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name != '' && inputs.tag_name || github.ref_name }}
+          name: oneMemo ${{ inputs.tag_name != '' && inputs.tag_name || github.ref_name }}
+          draft: ${{ inputs.draft || false }}
+          generate_release_notes: true
+          files: release-assets/*

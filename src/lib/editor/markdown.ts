@@ -544,14 +544,6 @@ export function extractNoteMeta(content: string): NoteMeta {
     }
   }
 
-  const urls = Array.from(
-    new Set(
-      (content || '')
-        .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
-        .match(/https?:\/\/[^\s)）>]+/g) ?? []
-    )
-  );
-
   return {
     title: title || '新建备忘录',
     summary: summary || (hasCode ? '[代码块]' : ''),
@@ -560,7 +552,6 @@ export function extractNoteMeta(content: string): NoteMeta {
     hasTable,
     hasImage,
     hasCode,
-    urls,
     charCount,
   };
 }
