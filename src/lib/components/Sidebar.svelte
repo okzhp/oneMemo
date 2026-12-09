@@ -545,9 +545,10 @@
             bind:this={folderInputEl}
             bind:value={newFolderName}
             type="text"
-            placeholder="输入名称，回车新建"
+            enterkeyhint="done"
+            placeholder={typeof window !== 'undefined' && window.innerWidth < 560 ? '输入文件夹名称' : '输入名称，回车新建'}
             aria-invalid={Boolean(addFolderError)}
-            class="flex-1 min-w-0 bg-transparent text-sm outline-none"
+            class="flex-1 min-w-0 bg-transparent text-base min-[560px]:text-sm outline-none"
             style="color: var(--m-fg);"
             oninput={() => {
               addFolderError = isDuplicateName(newFolderName) ? '已存在同名文件夹' : '';
@@ -567,6 +568,17 @@
             }}
             onblur={() => submitFolder(true)}
           />
+          <button
+            type="button"
+            class="min-[560px]:hidden shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium"
+            style="background: var(--m-accent-soft); color: var(--m-accent);"
+            aria-label="确认创建文件夹"
+            onpointerdown={(e) => e.preventDefault()}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => submitFolder(false)}
+          >
+            确定
+          </button>
         </div>
         <div class="flex items-center justify-between gap-1 pt-0.5" role="radiogroup" aria-label="选择文件夹颜色">
           {#each FOLDER_COLOR_PRESETS as preset (preset.id)}

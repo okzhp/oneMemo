@@ -81,6 +81,13 @@
   let copiedCodeBlockId = $state<string | null>(null);
   let showFormatBar = $state(false);
   let mobileTablePickerOpen = $state(false);
+  let inlineFormatState = $state({
+    bold: false,
+    italic: false,
+    underline: false,
+    strikeThrough: false,
+    code: false,
+  });
   let dragOver = $state(false);
   let editorSectionEl = $state<HTMLElement | null>(null);
   let scrollerEl = $state<HTMLDivElement | null>(null);
@@ -1658,6 +1665,98 @@
     focusBlock(idx, 'end');
   }
 
+  function syncInlineFormatState(): void {
+    const reset = () => {
+      if (
+        inlineFormatState.bold ||
+        inlineFormatState.italic ||
+        inlineFormatState.underline ||
+        inlineFormatState.strikeThrough ||
+        inlineFormatState.code
+      ) {
+        inlineFormatState = {
+          bold: false,
+          italic: false,
+          underline: false,
+          strikeThrough: false,
+          code: false,
+        };
+      }
+    };
+
+    if (isTrash || !note || !blocksRootEl) {
+      reset();
+      return;
+    }
+
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) {
+      reset();
+      return;
+    }
+
+    const anchorEl =
+      sel.anchorNode?.nodeType === Node.ELEMENT_NODE
+        ? (sel.anchorNode as HTMLElement)
+        : sel.anchorNode?.parentElement;
+    const editableRoot = anchorEl?.closest<HTMLElement>('.rich-editable');
+    if (!editableRoot || !blocksRootEl.contains(editableRoot)) {
+      reset();
+      return;
+    }
+
+    const queryCmd = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough', fallbackSel: string): boolean => {
+      try {
+        return document.queryCommandState(cmd);
+      } catch {
+        return Boolean(anchorEl?.closest(fallbackSel));
+      }
+    };
+
+    const range = sel.getRangeAt(0);
+    const codeEl =
+      range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.commonAncestorContainer as HTMLElement).closest('code')
+        : range.commonAncestorContainer.parentElement?.closest('code');
+    const inCode = Boolean(codeEl && editableRoot.contains(codeEl));
+
+    const next = {
+      bold: queryCmd('bold', 'b, strong'),
+      italic: queryCmd('italic', 'i, em'),
+      underline: queryCmd('underline', 'u'),
+      strikeThrough: queryCmd('strikeThrough', 's, strike, del'),
+      code: inCode,
+    };
+
+    if (
+      next.bold !== inlineFormatState.bold ||
+      next.italic !== inlineFormatState.italic ||
+      next.underline !== inlineFormatState.underline ||
+      next.strikeThrough !== inlineFormatState.strikeThrough ||
+      next.code !== inlineFormatState.code
+    ) {
+      inlineFormatState = next;
+    }
+  }
+
+  $effect(() => {
+    if (!note || isTrash) {
+      inlineFormatState = {
+        bold: false,
+        italic: false,
+        underline: false,
+        strikeThrough: false,
+        code: false,
+      };
+      return;
+    }
+    const onSelectionChange = () => syncInlineFormatState();
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  });
+
   function applyInlineStyle(cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough' | 'code'): void {
     if (isTrash) return;
     const sel = window.getSelection();
@@ -1701,6 +1800,8 @@
       document.execCommand(cmd);
     }
     editableRoot.dispatchEvent(new Event('input', { bubbles: true }));
+    syncInlineFormatState();
+    requestAnimationFrame(() => syncInlineFormatState());
   }
 
   function handlePasteMultiline(
@@ -3391,36 +3492,52 @@
           class="mobile-sheet-enter border-t px-3 py-2.5 space-y-2 shadow-[0_-6px_20px_-8px_rgba(0,0,0,0.12)]"
           style="background: var(--m-card); border-color: var(--m-border);"
         >
-          <!-- Row 1: Headings & Block Types (horizontally scrollable on narrow screens) -->
-          <div class="flex items-center gap-1.5 overflow-x-auto mobile-no-scrollbar">
+          <!-- Row 1: Headings & Paragraph Levels -->
+          <div class="grid grid-cols-4 gap-1.5">
             {#each [
               { kind: 'h1' as const, label: '标题' },
               { kind: 'h2' as const, label: '副标题' },
               { kind: 'h3' as const, label: '小标题' },
               { kind: 'p' as const, label: '正文' },
             ] as item (item.kind)}
+              {@const active = activeTextBlock?.type === item.kind}
               <button
                 type="button"
-                class="shrink-0 min-h-[38px] px-3 rounded-lg text-[14px] transition-colors"
-                style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'}; font-weight: {item.kind === 'p' ? '400' : '600'};"
+                aria-pressed={active}
+                class="min-h-[38px] px-2 rounded-lg text-[14px] transition-colors flex items-center justify-center"
+                style="
+                  background: {active ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                  color: {active ? 'var(--m-accent)' : 'var(--m-fg)'};
+                  box-shadow: {active ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 45%, transparent)' : 'none'};
+                  font-weight: {item.kind === 'p' ? '400' : '600'};
+                "
+                onpointerdown={(e) => e.preventDefault()}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => setActiveBlockType(item.kind)}
               >
                 {item.label}
               </button>
             {/each}
+          </div>
 
-            <span class="shrink-0 w-px h-5 mx-0.5" style="background: var(--m-border);"></span>
-
+          <!-- Row 2: Lists, Quote & Code Block (Dedicated Row) -->
+          <div class="grid grid-cols-4 gap-1.5">
             {#each [
               { kind: 'bullet' as const, label: '• 列表' },
               { kind: 'numbered' as const, label: '1. 编号' },
               { kind: 'quote' as const, label: '❝ 引用' },
             ] as item (item.kind)}
+              {@const active = activeTextBlock?.type === item.kind}
               <button
                 type="button"
-                class="shrink-0 min-h-[38px] px-3 rounded-lg text-[14px] transition-colors"
-                style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'};"
+                aria-pressed={active}
+                class="min-h-[38px] px-2 rounded-lg text-[13.5px] transition-colors flex items-center justify-center whitespace-nowrap"
+                style="
+                  background: {active ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                  color: {active ? 'var(--m-accent)' : 'var(--m-fg)'};
+                  box-shadow: {active ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 45%, transparent)' : 'none'};
+                "
+                onpointerdown={(e) => e.preventDefault()}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => setActiveBlockType(item.kind)}
               >
@@ -3430,22 +3547,34 @@
 
             <button
               type="button"
-              class="shrink-0 min-h-[38px] px-3 rounded-lg text-[13px] font-mono transition-colors"
-              style="background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-fg)'};"
+              aria-pressed={activeIsCodeBlock}
+              class="min-h-[38px] px-1.5 rounded-lg text-[12.5px] font-mono transition-colors flex items-center justify-center whitespace-nowrap"
+              style="
+                background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {activeIsCodeBlock ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 45%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={toggleActiveCodeBlock}
             >
-              &lt;/&gt; 代码块
+              &lt;/&gt; 代码
             </button>
           </div>
 
-          <!-- Row 2: Inline Styles + Close -->
+          <!-- Row 3: Inline Styles (with Active State Indicators) + Close -->
           <div class="flex items-center gap-1.5">
             <button
               type="button"
-              class="flex-1 min-h-[40px] rounded-lg text-[15px] font-bold flex items-center justify-center"
-              style="background: var(--m-hover); color: var(--m-fg);"
               aria-label="加粗"
+              aria-pressed={inlineFormatState.bold}
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] font-bold flex items-center justify-center transition-colors"
+              style="
+                background: {inlineFormatState.bold ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {inlineFormatState.bold ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {inlineFormatState.bold ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 50%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applyInlineStyle('bold')}
             >
@@ -3453,9 +3582,15 @@
             </button>
             <button
               type="button"
-              class="flex-1 min-h-[40px] rounded-lg text-[15px] italic flex items-center justify-center"
-              style="background: var(--m-hover); color: var(--m-fg);"
               aria-label="斜体"
+              aria-pressed={inlineFormatState.italic}
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] italic flex items-center justify-center transition-colors"
+              style="
+                background: {inlineFormatState.italic ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {inlineFormatState.italic ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {inlineFormatState.italic ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 50%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applyInlineStyle('italic')}
             >
@@ -3463,9 +3598,15 @@
             </button>
             <button
               type="button"
-              class="flex-1 min-h-[40px] rounded-lg text-[15px] underline flex items-center justify-center"
-              style="background: var(--m-hover); color: var(--m-fg);"
               aria-label="下划线"
+              aria-pressed={inlineFormatState.underline}
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] underline flex items-center justify-center transition-colors"
+              style="
+                background: {inlineFormatState.underline ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {inlineFormatState.underline ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {inlineFormatState.underline ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 50%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applyInlineStyle('underline')}
             >
@@ -3473,9 +3614,15 @@
             </button>
             <button
               type="button"
-              class="flex-1 min-h-[40px] rounded-lg text-[15px] line-through flex items-center justify-center"
-              style="background: var(--m-hover); color: var(--m-fg);"
               aria-label="删除线"
+              aria-pressed={inlineFormatState.strikeThrough}
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] line-through flex items-center justify-center transition-colors"
+              style="
+                background: {inlineFormatState.strikeThrough ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {inlineFormatState.strikeThrough ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {inlineFormatState.strikeThrough ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 50%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applyInlineStyle('strikeThrough')}
             >
@@ -3483,9 +3630,15 @@
             </button>
             <button
               type="button"
-              class="flex-1 min-h-[40px] rounded-lg text-[13px] font-mono flex items-center justify-center"
-              style="background: var(--m-hover); color: var(--m-fg);"
               aria-label="等宽代码"
+              aria-pressed={inlineFormatState.code}
+              class="flex-1 min-h-[40px] rounded-lg text-[13px] font-mono flex items-center justify-center transition-colors"
+              style="
+                background: {inlineFormatState.code ? 'var(--m-accent-soft)' : 'var(--m-hover)'};
+                color: {inlineFormatState.code ? 'var(--m-accent)' : 'var(--m-fg)'};
+                box-shadow: {inlineFormatState.code ? 'inset 0 0 0 1.5px color-mix(in srgb, var(--m-accent) 50%, transparent)' : 'none'};
+              "
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applyInlineStyle('code')}
             >
@@ -3496,6 +3649,7 @@
               class="w-10 min-h-[40px] rounded-lg flex items-center justify-center shrink-0"
               style="color: var(--m-muted);"
               aria-label="收起格式面板"
+              onpointerdown={(e) => e.preventDefault()}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => (showFormatBar = false)}
             >
@@ -3527,6 +3681,7 @@
                 type="button"
                 class="shrink-0 min-h-[38px] px-3 rounded-lg text-[13px] font-medium tabular-nums transition-colors"
                 style="background: var(--m-hover); color: var(--m-fg);"
+                onpointerdown={(e) => e.preventDefault()}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => {
                   mobileTablePickerOpen = false;
@@ -3542,6 +3697,7 @@
             class="w-9 min-h-[38px] rounded-lg flex items-center justify-center shrink-0"
             style="color: var(--m-muted);"
             aria-label="取消插入表格"
+            onpointerdown={(e) => e.preventDefault()}
             onmousedown={(e) => e.preventDefault()}
             onclick={() => (mobileTablePickerOpen = false)}
           >
@@ -3564,10 +3720,12 @@
           style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-fg)'};"
           aria-label="排版格式"
           aria-expanded={showFormatBar}
+          onpointerdown={(e) => e.preventDefault()}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => {
             mobileTablePickerOpen = false;
             showFormatBar = !showFormatBar;
+            if (showFormatBar) syncInlineFormatState();
           }}
         >
           Aa
@@ -3578,6 +3736,7 @@
           class="touch-btn shrink-0 rounded-lg flex items-center justify-center transition-colors"
           style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-fg)'};"
           aria-label="待办清单"
+          onpointerdown={(e) => e.preventDefault()}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => setActiveBlockType('todo')}
         >
@@ -3589,21 +3748,11 @@
 
         <button
           type="button"
-          class="touch-btn shrink-0 rounded-lg font-bold flex items-center justify-center"
-          style="color: var(--m-fg);"
-          aria-label="加粗"
-          onmousedown={(e) => e.preventDefault()}
-          onclick={() => applyInlineStyle('bold')}
-        >
-          B
-        </button>
-
-        <button
-          type="button"
           class="touch-btn shrink-0 rounded-lg flex items-center justify-center transition-colors"
           style="background: {mobileTablePickerOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {mobileTablePickerOpen ? 'var(--m-accent)' : 'var(--m-fg)'};"
           aria-label="插入表格"
           aria-expanded={mobileTablePickerOpen}
+          onpointerdown={(e) => e.preventDefault()}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => {
             showFormatBar = false;

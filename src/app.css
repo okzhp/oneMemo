@@ -1078,8 +1078,48 @@ mark.search-hl {
     line-height: 1.65;
   }
 
+  /* Mobile touch-physics swipe row: floating rounded action tiles + spring bounce (zero desktop impact) */
   .swipe-reveal {
+    position: relative;
+    display: block;
+    overflow: hidden;
     border-radius: 1rem;
+    touch-action: pan-y;
+    scroll-snap-type: none;
+  }
+
+  .swipe-reveal-content {
+    position: relative;
+    z-index: 2;
+    scroll-snap-align: none;
+    will-change: transform;
+  }
+
+  .swipe-reveal-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1;
+    scroll-snap-align: none;
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+    padding-left: 8px;
+    opacity: var(--swipe-opacity, 0);
+    transform: translate3d(var(--swipe-tx, 14px), 0, 0) scale(var(--swipe-scale, 0.92));
+    pointer-events: var(--swipe-pe, none);
+    will-change: transform, opacity;
+  }
+
+  .swipe-reveal-panel.mobile-swipe-panel-spring {
+    transition:
+      transform 340ms cubic-bezier(0.22, 1.32, 0.36, 1),
+      opacity 180ms ease;
+  }
+
+  .swipe-reveal-panel.mobile-swipe-panel-dragging {
+    transition: none;
   }
 
   /* Inset elevated note cards on mobile list canvas for effortless thumb scanning */
@@ -1093,13 +1133,24 @@ mark.search-hl {
       border-color 140ms ease;
   }
 
+  .mobile-note-card.mobile-swipe-spring {
+    transition:
+      transform 340ms cubic-bezier(0.22, 1.32, 0.36, 1),
+      background-color 140ms ease,
+      border-color 140ms ease;
+  }
+
+  .mobile-note-card.mobile-swipe-dragging {
+    transition: none;
+  }
+
   .mobile-note-card.mobile-note-card-selected {
     background: var(--m-active);
     border-color: color-mix(in srgb, var(--m-accent) 32%, var(--m-border));
   }
 
   @media (hover: none) {
-    .mobile-note-card:active {
+    .mobile-note-card:not(.mobile-swipe-dragging):not(.mobile-swipe-open):active {
       transform: scale(0.985);
       background: var(--m-hover);
     }

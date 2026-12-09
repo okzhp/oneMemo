@@ -328,7 +328,163 @@
           : '全部备忘录'
   );
 
+  // 移动端左滑交互状态（跟手阻尼 + 阈值微振 + 弹性回弹，严格仅 <560px 生效）
+  const SWIPE_OPEN_THRESHOLD = 52;
+  let openSwipeNoteId = $state<string | null>(null);
+  let dragSwipeNoteId = $state<string | null>(null);
+  let dragSwipeOffset = $state(0);
+  let swipeTouchStartX = 0;
+  let swipeTouchStartY = 0;
+  let swipeTouchBaseOffset = 0;
+  let swipeTouchLastX = 0;
+  let swipeTouchLastTime = 0;
+  let swipeVelocityX = 0;
+  let swipeDirectionLocked: 'horizontal' | 'vertical' | null = null;
+  let swipeThresholdHapticFired = false;
+  let swipeOverscrollHapticFired = false;
+  let suppressClickAfterSwipeUntil = 0;
+
+  function triggerMobileHaptic(): void {
+    if (typeof window === 'undefined') return;
+    const bridge = (window as Window & { OneMemoNative?: { hapticTick?: () => void } }).OneMemoNative;
+    if (bridge?.hapticTick) {
+      try {
+        bridge.hapticTick();
+        return;
+      } catch {
+        // fall through to Web Vibration API
+      }
+    }
+    try {
+      navigator.vibrate?.(10);
+    } catch {
+      // ignore unsupported browsers
+    }
+  }
+
+  function swipeActionWidth(note: Note): number {
+    // 2 个圆角操作块 + 6px 间距 + 左侧 8px 呼吸留白
+    return note.deleted_at ? 162 : 158;
+  }
+
+  function getSwipeOffset(note: Note): number {
+    if (batchMode) return 0;
+    if (dragSwipeNoteId === note.id) return dragSwipeOffset;
+    if (openSwipeNoteId === note.id) return swipeActionWidth(note);
+    return 0;
+  }
+
+  function handleSwipeTouchStart(note: Note, e: TouchEvent): void {
+    if (batchMode || typeof window === 'undefined' || window.innerWidth >= 560) return;
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    // 避让系统左边缘返回手势区域
+    if (touch.clientX < 28 && openSwipeNoteId !== note.id) return;
+
+    if (openSwipeNoteId && openSwipeNoteId !== note.id) {
+      openSwipeNoteId = null;
+    }
+
+    swipeTouchStartX = touch.clientX;
+    swipeTouchStartY = touch.clientY;
+    swipeTouchLastX = touch.clientX;
+    swipeTouchLastTime = e.timeStamp || performance.now();
+    swipeVelocityX = 0;
+    swipeTouchBaseOffset = openSwipeNoteId === note.id ? swipeActionWidth(note) : 0;
+    swipeDirectionLocked = null;
+    swipeThresholdHapticFired = swipeTouchBaseOffset >= SWIPE_OPEN_THRESHOLD;
+    swipeOverscrollHapticFired = false;
+  }
+
+  function handleSwipeTouchMove(note: Note, e: TouchEvent): void {
+    if (batchMode || typeof window === 'undefined' || window.innerWidth >= 560) return;
+    if (e.touches.length !== 1 || swipeTouchLastTime === 0) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - swipeTouchStartX;
+    const dy = touch.clientY - swipeTouchStartY;
+
+    if (swipeDirectionLocked === null) {
+      if (Math.abs(dx) < 7 && Math.abs(dy) < 7) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+        // 卡片未展开且向右滑动时不劫持，避免干扰系统边缘返回
+        if (swipeTouchBaseOffset === 0 && dx > 0) {
+          swipeDirectionLocked = 'vertical';
+          return;
+        }
+        swipeDirectionLocked = 'horizontal';
+        dragSwipeNoteId = note.id;
+      } else {
+        swipeDirectionLocked = 'vertical';
+        if (openSwipeNoteId) openSwipeNoteId = null;
+        return;
+      }
+    }
+
+    if (swipeDirectionLocked !== 'horizontal') return;
+
+    const now = e.timeStamp || performance.now();
+    const dt = Math.max(1, now - swipeTouchLastTime);
+    swipeVelocityX = (touch.clientX - swipeTouchLastX) / dt;
+    swipeTouchLastX = touch.clientX;
+    swipeTouchLastTime = now;
+
+    const maxW = swipeActionWidth(note);
+    const raw = swipeTouchBaseOffset - dx;
+    let nextOffset = 0;
+    if (raw <= 0) {
+      nextOffset = 0;
+    } else if (raw <= maxW) {
+      nextOffset = raw;
+    } else {
+      // 超过操作区宽度时增加自然橡皮筋阻尼（回弹手感）
+      nextOffset = maxW + Math.min(34, (raw - maxW) * 0.28);
+    }
+
+    dragSwipeOffset = nextOffset;
+
+    if (!swipeThresholdHapticFired && nextOffset >= SWIPE_OPEN_THRESHOLD) {
+      swipeThresholdHapticFired = true;
+      triggerMobileHaptic();
+    } else if (swipeThresholdHapticFired && nextOffset < SWIPE_OPEN_THRESHOLD - 18) {
+      swipeThresholdHapticFired = false;
+    }
+
+    if (!swipeOverscrollHapticFired && nextOffset >= maxW + 18) {
+      swipeOverscrollHapticFired = true;
+      triggerMobileHaptic();
+    }
+  }
+
+  function handleSwipeTouchEnd(note: Note): void {
+    swipeTouchLastTime = 0;
+    if (swipeDirectionLocked !== 'horizontal' || dragSwipeNoteId !== note.id) {
+      swipeDirectionLocked = null;
+      return;
+    }
+
+    const offset = dragSwipeOffset;
+    const shouldOpen =
+      swipeVelocityX < -0.35
+        ? true
+        : swipeVelocityX > 0.35
+          ? false
+          : offset >= SWIPE_OPEN_THRESHOLD;
+
+    if (shouldOpen && !swipeThresholdHapticFired) {
+      triggerMobileHaptic();
+    }
+
+    openSwipeNoteId = shouldOpen ? note.id : null;
+    dragSwipeNoteId = null;
+    dragSwipeOffset = 0;
+    swipeDirectionLocked = null;
+    suppressClickAfterSwipeUntil = performance.now() + 260;
+  }
+
   function closeSwipeContainer(target: EventTarget | null): void {
+    openSwipeNoteId = null;
+    dragSwipeNoteId = null;
+    dragSwipeOffset = 0;
     if (!(target instanceof HTMLElement)) return;
     const scroller = target.closest<HTMLElement>('.swipe-reveal');
     scroller?.scrollTo({ left: 0, behavior: 'smooth' });
@@ -424,14 +580,15 @@
                 class="touch-btn flex items-center justify-center rounded-lg transition-colors"
                 style="color: var(--m-muted);"
                 aria-label="批量选择"
-                onclick={() => enterBatchMode()}
+                onclick={() => {
+                  openSwipeNoteId = null;
+                  enterBatchMode();
+                }}
               >
                 <svg aria-hidden="true" width="19" height="19" class="min-[560px]:w-[18px] min-[560px]:h-[18px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="5" width="6" height="6" rx="1.5" />
-                  <path d="M5 8l1.2 1.2L8.2 7" />
-                  <line x1="13" y1="8" x2="21" y2="8" />
-                  <rect x="3" y="14" width="6" height="6" rx="1.5" />
-                  <line x1="13" y1="17" x2="21" y2="17" />
+                  <path d="m11.5 14.5 2 2 4-4" />
+                  <rect width="13" height="13" x="8" y="8" rx="2.5" />
+                  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
                 </svg>
               </button>
             {/if}
@@ -544,11 +701,12 @@
     </div>
   {/if}
 
-  <!-- Notes Scroll List (Pure CSS Scroll-Snap Swipe-to-Reveal on Mobile + Right-Click Context Menu on Desktop) -->
+  <!-- Notes Scroll List (Touch-Physics Rounded Swipe-to-Reveal on Mobile + Right-Click Context Menu on Desktop) -->
   <div
     class="flex-1 overflow-y-auto thin-scroll px-3 min-[560px]:px-2 pt-1 min-[560px]:pt-0 pb-28 min-[560px]:pb-4 space-y-2 min-[560px]:space-y-1"
     onscroll={() => {
       if (contextNote) closeNoteContextMenu();
+      if (openSwipeNoteId && !dragSwipeNoteId) openSwipeNoteId = null;
     }}
   >
     {#if notes.length === 0}
@@ -560,6 +718,11 @@
         {@const meta = extractNoteMeta(note.content)}
         {@const selected = batchMode ? selectedIdSet.has(note.id) : note.id === activeNoteId}
         {@const folder = activeNav === 'all' || activeNav === 'pinned' ? getFolder(note.folder_id) : null}
+        {@const swipeOffset = getSwipeOffset(note)}
+        {@const isDraggingSwipe = dragSwipeNoteId === note.id}
+        {@const isOpenSwipe = openSwipeNoteId === note.id}
+        {@const swipeMaxW = swipeActionWidth(note)}
+        {@const swipeProgress = Math.min(1, swipeOffset / swipeMaxW)}
 
         <div class={batchMode ? '' : 'swipe-reveal'}>
           <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -567,11 +730,26 @@
           <div
             class="swipe-reveal-content note-card-surface mobile-note-card rounded-2xl min-[560px]:rounded-xl px-4 py-3.5 min-[560px]:px-3 min-[560px]:py-2.5 transition-colors select-none flex items-start gap-3 min-[560px]:gap-2.5"
             class:mobile-note-card-selected={batchMode ? selected : false}
-            style="--note-bg: {selected ? 'var(--m-active)' : contextNote?.id === note.id ? 'var(--m-hover)' : 'var(--m-list)'};"
+            class:mobile-swipe-dragging={isDraggingSwipe}
+            class:mobile-swipe-spring={!isDraggingSwipe}
+            class:mobile-swipe-open={isOpenSwipe}
+            style="
+              --note-bg: {selected ? 'var(--m-active)' : contextNote?.id === note.id ? 'var(--m-hover)' : 'var(--m-list)'};
+              {swipeOffset > 0 ? `transform: translate3d(-${swipeOffset}px, 0, 0);` : ''}
+            "
+            ontouchstart={(e) => handleSwipeTouchStart(note, e)}
+            ontouchmove={(e) => handleSwipeTouchMove(note, e)}
+            ontouchend={() => handleSwipeTouchEnd(note)}
+            ontouchcancel={() => handleSwipeTouchEnd(note)}
             onmousedown={(e) => {
               if (e.button === 2) e.preventDefault();
             }}
             onclick={(e) => {
+              if (performance.now() < suppressClickAfterSwipeUntil) return;
+              if (openSwipeNoteId) {
+                openSwipeNoteId = null;
+                return;
+              }
               if (batchMode) {
                 toggleSelectNote(note.id, e.shiftKey);
               } else {
@@ -645,17 +823,30 @@
           </div>
 
           {#if !batchMode}
-            <!-- Swipe-to-Reveal Action Strip (Icon + Label on Mobile, Compact on Desktop) -->
-            <div class="swipe-reveal-panel" role="group" aria-label="{meta.title} 快捷操作">
+            <!-- Swipe-to-Reveal Action Strip (Floating Rounded Tiles on Mobile, Compact on Desktop) -->
+            <div
+              class="swipe-reveal-panel"
+              class:mobile-swipe-panel-dragging={isDraggingSwipe}
+              class:mobile-swipe-panel-spring={!isDraggingSwipe}
+              style="
+                --swipe-opacity: {swipeProgress <= 0.02 ? 0 : Math.min(1, swipeProgress * 1.4)};
+                --swipe-tx: {(1 - swipeProgress) * 14}px;
+                --swipe-scale: {0.92 + 0.08 * swipeProgress};
+                --swipe-pe: {isOpenSwipe ? 'auto' : 'none'};
+              "
+              role="group"
+              aria-label="{meta.title} 快捷操作"
+            >
               {#if !note.deleted_at}
                 <button
                   type="button"
                   tabindex="-1"
-                  class="min-w-[72px] min-[560px]:min-w-0 px-3.5 text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
+                  class="w-[72px] min-[560px]:w-auto px-3 min-[560px]:px-3.5 rounded-2xl min-[560px]:rounded-none text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
                   style="background: var(--m-accent);"
                   aria-label="{note.is_pinned ? '取消置顶' : '置顶'} {meta.title}"
                   onclick={(e) => {
                     e.stopPropagation();
+                    triggerMobileHaptic();
                     closeSwipeContainer(e.currentTarget);
                     onTogglePin(note.id);
                   }}
@@ -669,11 +860,12 @@
                 <button
                   type="button"
                   tabindex="-1"
-                  class="min-w-[72px] min-[560px]:min-w-0 px-3.5 text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
+                  class="w-[72px] min-[560px]:w-auto px-3 min-[560px]:px-3.5 rounded-2xl min-[560px]:rounded-none text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
                   style="background: var(--m-danger);"
                   aria-label="删除 {meta.title}"
                   onclick={(e) => {
                     e.stopPropagation();
+                    triggerMobileHaptic();
                     closeSwipeContainer(e.currentTarget);
                     onSoftDelete(note.id);
                   }}
@@ -689,11 +881,12 @@
                 <button
                   type="button"
                   tabindex="-1"
-                  class="min-w-[72px] min-[560px]:min-w-0 px-3.5 text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
+                  class="w-[72px] min-[560px]:w-auto px-3 min-[560px]:px-3.5 rounded-2xl min-[560px]:rounded-none text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
                   style="background: var(--m-accent);"
                   aria-label="恢复 {meta.title}"
                   onclick={(e) => {
                     e.stopPropagation();
+                    triggerMobileHaptic();
                     closeSwipeContainer(e.currentTarget);
                     onRestore(note.id);
                   }}
@@ -707,11 +900,12 @@
                 <button
                   type="button"
                   tabindex="-1"
-                  class="min-w-[76px] min-[560px]:min-w-0 px-3.5 text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
+                  class="w-[76px] min-[560px]:w-auto px-3 min-[560px]:px-3.5 rounded-2xl min-[560px]:rounded-none text-xs min-[560px]:text-[13px] font-medium text-white flex flex-col min-[560px]:flex-row items-center justify-center gap-1"
                   style="background: var(--m-danger);"
                   aria-label="彻底删除 {meta.title}"
                   onclick={(e) => {
                     e.stopPropagation();
+                    triggerMobileHaptic();
                     closeSwipeContainer(e.currentTarget);
                     onPurge(note.id);
                   }}
