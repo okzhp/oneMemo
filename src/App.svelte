@@ -1603,7 +1603,7 @@
     ></div>
   {/if}
 
-  <div class="{mobileStage === 'list' ? 'flex' : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0">
+  <div class="{mobileStage === 'list' ? 'flex mobile-stage-list' : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0">
     <NoteList
       bind:this={noteListRef}
       notes={displayedNotes}
@@ -1674,7 +1674,7 @@
 
   <div
     bind:this={editorWrapEl}
-    class="{mobileStage === 'editor' ? 'flex' : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
+    class="{mobileStage === 'editor' ? 'flex mobile-stage-editor' : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
   >
     <NoteEditor
       bind:this={noteEditorRef}
@@ -1777,7 +1777,7 @@
             type="submit"
             value="cancel"
             autofocus
-            class="px-3.5 py-1.5 rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
+            class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           >
             取消
@@ -1785,7 +1785,7 @@
           <button
             type="submit"
             value="confirm"
-            class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
+            class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
             style="background: var(--m-danger); color: #ffffff;"
           >
             {pendingDelete.kind === 'soft' || pendingDelete.kind === 'batch-soft'

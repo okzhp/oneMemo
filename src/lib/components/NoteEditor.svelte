@@ -80,6 +80,7 @@
   let isDragSelecting = $state(false);
   let copiedCodeBlockId = $state<string | null>(null);
   let showFormatBar = $state(false);
+  let mobileTablePickerOpen = $state(false);
   let dragOver = $state(false);
   let editorSectionEl = $state<HTMLElement | null>(null);
   let scrollerEl = $state<HTMLDivElement | null>(null);
@@ -337,6 +338,14 @@
       closeFind();
       return true;
     }
+    if (mobileTablePickerOpen) {
+      mobileTablePickerOpen = false;
+      return true;
+    }
+    if (showFormatBar && typeof window !== 'undefined' && window.innerWidth < 560) {
+      showFormatBar = false;
+      return true;
+    }
     return false;
   }
 
@@ -482,6 +491,7 @@
       closeFolderMenu();
       closeSlashMenu();
       closeToolbarTablePicker();
+      mobileTablePickerOpen = false;
       return;
     }
     if (note.id !== loadedNoteId) {
@@ -500,6 +510,7 @@
       closeFolderMenu();
       closeSlashMenu();
       closeToolbarTablePicker();
+      mobileTablePickerOpen = false;
       hydrateImages(blocks);
     }
   });
@@ -910,6 +921,13 @@
   const isTrash = $derived(Boolean(note?.deleted_at));
   const meta = $derived(note ? extractNoteMeta(note.content) : null);
   const canUndo = $derived(undoStack.length > 0 && !isTrash);
+  const canRedo = $derived(redoStack.length > 0 && !isTrash);
+
+  function dismissMobileKeyboard(): void {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }
 
   const activeTextBlock = $derived.by((): TextBlock | null => {
     const blk = blocks[activeBlockIdx];
@@ -2257,17 +2275,17 @@
 
   <!-- Top Editor Toolbar (Apple Notes Restrained Aesthetic; hidden on desktop when no note selected) -->
   <header
-    class="{note ? 'flex' : 'flex min-[560px]:hidden'} min-h-12 px-3 sm:px-4 items-center justify-between gap-2 border-b shrink-0 relative"
+    class="{note ? 'flex' : 'flex min-[560px]:hidden'} min-h-[52px] min-[560px]:min-h-12 px-3 sm:px-4 items-center justify-between gap-2 border-b shrink-0 relative"
     style="border-color: var(--m-border);"
   >
-    <div class="flex items-center gap-2 min-w-0">
+    <div class="flex items-center gap-1.5 min-[560px]:gap-2 min-w-0">
       <button
         type="button"
-        class="min-[560px]:hidden touch-btn inline-flex items-center gap-0.5 pr-1.5 rounded-lg text-sm font-medium"
+        class="min-[560px]:hidden touch-btn -ml-1 pl-1 pr-2 inline-flex items-center gap-0.5 rounded-lg text-[15px] font-medium"
         style="color: var(--m-accent);"
         onclick={onBackMobile}
       >
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
           <polyline points="15 18 9 12 15 6" />
         </svg>
         <span>返回</span>
@@ -2282,7 +2300,7 @@
           data-keep-draft="true"
           aria-label="选择文件夹"
           aria-expanded={folderMenuOpen}
-          class="folder-picker-anchor inline-flex items-center gap-1.5 text-[13px] px-2.5 py-1.5 rounded-md outline-none max-w-[176px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
+          class="folder-picker-anchor inline-flex items-center gap-1.5 text-[13px] px-2.5 py-2 min-[560px]:py-1.5 rounded-lg min-[560px]:rounded-md outline-none max-w-[148px] min-[560px]:max-w-[176px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
           style="background: {folderMenuOpen ? 'var(--m-active)' : 'var(--m-hover)'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={toggleFolderMenu}
         >
@@ -2335,7 +2353,7 @@
           <div class="w-48 max-h-64 overflow-y-auto thin-scroll p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
-              class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
               style="background: {!note.folder_id ? 'var(--m-active)' : 'transparent'}; color: {!note.folder_id ? 'var(--m-fg)' : 'var(--m-muted)'};"
               onclick={() => {
                 closeFolderMenu();
@@ -2352,7 +2370,7 @@
             {#each folders as f (f.id)}
               <button
                 type="button"
-                class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+                class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
                 style="background: {note.folder_id === f.id ? 'var(--m-active)' : 'transparent'}; color: {note.folder_id === f.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
                 onclick={() => {
                   closeFolderMenu();
@@ -2517,7 +2535,23 @@
           <div class="w-48 p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
-              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="min-[560px]:hidden w-full px-2.5 py-2.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              style="color: var(--m-fg);"
+              onclick={() => {
+                closeMoreMenu();
+                openFind();
+              }}
+            >
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <span>文内查找</span>
+            </button>
+
+            <button
+              type="button"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-fg)'};"
               onclick={() => {
                 closeMoreMenu();
@@ -2533,7 +2567,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-fg);"
               onclick={async () => {
                 closeMoreMenu();
@@ -2555,7 +2589,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-fg);"
               onclick={async () => {
                 closeMoreMenu();
@@ -2580,7 +2614,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-danger);"
               onclick={() => {
                 closeMoreMenu();
@@ -2623,7 +2657,7 @@
   {#if note && findOpen}
     <div
       data-keep-draft="true"
-      class="absolute top-14 right-4 z-30 w-[min(320px,calc(100%-24px))] rounded-xl border px-2.5 py-1.5 shadow-xl flex items-center gap-1.5 text-sm"
+      class="absolute top-14 right-3 min-[560px]:right-4 z-30 w-[min(320px,calc(100%-24px))] rounded-xl border px-2.5 py-1.5 shadow-xl flex items-center gap-1.5 text-sm"
       style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
     >
       <div class="relative flex-1 flex items-center min-w-0">
@@ -2645,9 +2679,10 @@
           bind:this={findInputEl}
           bind:value={findQuery}
           type="text"
+          enterkeyhint="search"
           aria-label="在当前备忘录中查找"
           placeholder="查找..."
-          class="w-full pl-8 pr-12 py-1 rounded-lg text-sm outline-none bg-transparent"
+          class="w-full pl-8 pr-12 py-1.5 min-[560px]:py-1 rounded-lg text-base min-[560px]:text-sm outline-none bg-transparent"
           style="color: var(--m-fg);"
           oncompositionend={(e) => {
             findCompEndAt = e.timeStamp;
@@ -2686,7 +2721,7 @@
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
           aria-label="上一个匹配"
           onclick={() => stepFindMatch(-1)}
@@ -2698,7 +2733,7 @@
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
           aria-label="下一个匹配"
           onclick={() => stepFindMatch(1)}
@@ -2709,7 +2744,7 @@
         </button>
         <button
           type="button"
-          class="p-1.5 rounded-md transition-colors hover:opacity-80"
+          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80"
           style="color: var(--m-muted);"
           aria-label="关闭查找"
           onclick={closeFind}
@@ -2723,10 +2758,10 @@
     </div>
   {/if}
 
-  <!-- Progressive Disclosure Apple Notes-style Format Strip (Aa, wraps cleanly when narrow) -->
+  <!-- Progressive Disclosure Apple Notes-style Format Strip (Desktop >= 560px; Mobile renders bottom thumb sheet) -->
   {#if note && !isTrash && showFormatBar}
     <div
-      class="px-3.5 py-2 border-b flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-[13px]"
+      class="hidden min-[560px]:flex px-3.5 py-2 border-b flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0 text-[13px]"
       style="background: var(--m-sidebar); border-color: var(--m-border);"
     >
       <!-- Block Heading / Paragraph Levels -->
@@ -2848,7 +2883,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     bind:this={scrollerEl}
-    class="editor-scroller flex-1 overflow-y-auto thin-scroll px-5 sm:px-9 py-6"
+    class="editor-scroller flex-1 overflow-y-auto thin-scroll px-4 min-[560px]:px-5 sm:px-9 py-4 min-[560px]:py-6"
     onpointerdown={handleScrollerPointerDown}
     onscroll={() => {
       if (slashOpen) closeSlashMenu();
@@ -2995,7 +3030,7 @@
                         <div class="flex items-center gap-1.5">
                           <button
                             type="button"
-                            class="px-1.5 py-0.5 rounded hover:opacity-80"
+                            class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
                             style="background: var(--m-hover);"
                             onmousedown={(e) => e.preventDefault()}
                             onclick={() => addTableRow(idx)}
@@ -3004,7 +3039,7 @@
                           </button>
                           <button
                             type="button"
-                            class="px-1.5 py-0.5 rounded hover:opacity-80"
+                            class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
                             style="background: var(--m-hover);"
                             onmousedown={(e) => e.preventDefault()}
                             onclick={() => addTableCol(idx)}
@@ -3014,7 +3049,7 @@
                           {#if block.rows.length > 1}
                             <button
                               type="button"
-                              class="px-1.5 py-0.5 rounded hover:opacity-80"
+                              class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
                               onmousedown={(e) => e.preventDefault()}
                               onclick={() => removeTableRow(idx)}
                             >
@@ -3024,7 +3059,7 @@
                           {#if (block.rows[0]?.length ?? 0) > 1}
                             <button
                               type="button"
-                              class="px-1.5 py-0.5 rounded hover:opacity-80"
+                              class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
                               onmousedown={(e) => e.preventDefault()}
                               onclick={() => removeTableCol(idx)}
                             >
@@ -3034,7 +3069,7 @@
                         </div>
                         <button
                           type="button"
-                          class="px-1.5 py-0.5 rounded hover:opacity-80"
+                          class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
                           style="color: var(--m-danger);"
                           onmousedown={(e) => e.preventDefault()}
                           onclick={() => deleteBlock(idx)}
@@ -3063,7 +3098,7 @@
                     value={block.language}
                     aria-label="代码语言"
                     placeholder="plain text"
-                    class="bg-transparent outline-none font-mono text-xs w-32"
+                    class="bg-transparent outline-none font-mono text-[13px] min-[560px]:text-xs w-32"
                     style="color: var(--m-muted);"
                     onfocus={() => {
                       selectedRange = null;
@@ -3076,7 +3111,7 @@
                   <div class="flex items-center gap-1.5">
                     <button
                       type="button"
-                      class="px-2 py-0.5 rounded text-xs transition-opacity hover:opacity-80"
+                      class="px-2.5 py-1.5 min-[560px]:px-2 min-[560px]:py-0.5 rounded text-xs transition-opacity hover:opacity-80"
                       style="background: var(--m-hover); color: {copiedCodeBlockId === block.id ? 'var(--m-success)' : 'var(--m-muted)'};"
                       onmousedown={(e) => e.preventDefault()}
                       onclick={() => void copyCodeBlock(block)}
@@ -3086,7 +3121,7 @@
                     {#if !isTrash}
                       <button
                         type="button"
-                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-1.5 py-0.5 rounded text-xs transition-opacity"
+                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-2.5 py-1.5 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded text-xs transition-opacity"
                         style="color: var(--m-danger);"
                         onmousedown={(e) => e.preventDefault()}
                         onclick={() => deleteBlock(idx)}
@@ -3343,93 +3378,309 @@
     {/if}
   </div>
 
-  <!-- Mobile Bottom Quick-Format Accessory Bar (Tracks Soft Keyboard & Safe Area) -->
+  <!-- Mobile Bottom Thumb-Zone Dock: Format Sheet + Table Preset Sheet + Quick Accessory Bar -->
   {#if note && !isTrash}
     <div
-      class="min-[560px]:hidden shrink-0 border-t px-2 py-1.5 flex items-center justify-around gap-1 text-sm"
-      style="background: var(--m-sidebar); border-color: var(--m-border); margin-bottom: var(--kb-offset);"
+      class="min-[560px]:hidden shrink-0"
+      style="margin-bottom: var(--kb-offset);"
     >
-      <button
-        type="button"
-        class="touch-btn px-2.5 rounded-lg font-semibold flex items-center justify-center"
-        style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-fg)'};"
-        aria-label="排版格式"
-        onmousedown={(e) => e.preventDefault()}
-        onclick={() => (showFormatBar = !showFormatBar)}
-      >
-        Aa
-      </button>
+      <!-- Mobile Thumb-Zone Format Sheet (Aa) -->
+      {#if showFormatBar}
+        <div
+          data-keep-draft="true"
+          class="mobile-sheet-enter border-t px-3 py-2.5 space-y-2 shadow-[0_-6px_20px_-8px_rgba(0,0,0,0.12)]"
+          style="background: var(--m-card); border-color: var(--m-border);"
+        >
+          <!-- Row 1: Headings & Block Types (horizontally scrollable on narrow screens) -->
+          <div class="flex items-center gap-1.5 overflow-x-auto mobile-no-scrollbar">
+            {#each [
+              { kind: 'h1' as const, label: '标题' },
+              { kind: 'h2' as const, label: '副标题' },
+              { kind: 'h3' as const, label: '小标题' },
+              { kind: 'p' as const, label: '正文' },
+            ] as item (item.kind)}
+              <button
+                type="button"
+                class="shrink-0 min-h-[38px] px-3 rounded-lg text-[14px] transition-colors"
+                style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'}; font-weight: {item.kind === 'p' ? '400' : '600'};"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => setActiveBlockType(item.kind)}
+              >
+                {item.label}
+              </button>
+            {/each}
 
-      <button
-        type="button"
-        class="touch-btn rounded-lg flex items-center justify-center"
-        style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-fg)'};"
-        aria-label="待办清单"
-        onmousedown={(e) => e.preventDefault()}
-        onclick={() => setActiveBlockType('todo')}
-      >
-        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-          <circle cx="12" cy="12" r="9" />
-          <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
-        </svg>
-      </button>
+            <span class="shrink-0 w-px h-5 mx-0.5" style="background: var(--m-border);"></span>
 
-      <button
-        type="button"
-        class="touch-btn rounded-lg font-bold flex items-center justify-center"
-        style="color: var(--m-fg);"
-        aria-label="加粗"
-        onmousedown={(e) => e.preventDefault()}
-        onclick={() => applyInlineStyle('bold')}
-      >
-        B
-      </button>
+            {#each [
+              { kind: 'bullet' as const, label: '• 列表' },
+              { kind: 'numbered' as const, label: '1. 编号' },
+              { kind: 'quote' as const, label: '❝ 引用' },
+            ] as item (item.kind)}
+              <button
+                type="button"
+                class="shrink-0 min-h-[38px] px-3 rounded-lg text-[14px] transition-colors"
+                style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'};"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => setActiveBlockType(item.kind)}
+              >
+                {item.label}
+              </button>
+            {/each}
 
-      <button
-        type="button"
-        class="touch-btn rounded-lg flex items-center justify-center"
-        style="color: var(--m-fg);"
-        aria-label="插入表格"
-        onmousedown={(e) => e.preventDefault()}
-        onclick={() => insertTable(3, 3)}
-      >
-        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-          <rect x="3" y="4" width="18" height="16" rx="2" />
-          <line x1="3" y1="10" x2="21" y2="10" />
-          <line x1="3" y1="15" x2="21" y2="15" />
-          <line x1="9" y1="4" x2="9" y2="20" />
-          <line x1="15" y1="4" x2="15" y2="20" />
-        </svg>
-      </button>
+            <button
+              type="button"
+              class="shrink-0 min-h-[38px] px-3 rounded-lg text-[13px] font-mono transition-colors"
+              style="background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'var(--m-hover)'}; color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-fg)'};"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={toggleActiveCodeBlock}
+            >
+              &lt;/&gt; 代码块
+            </button>
+          </div>
 
-      <button
-        type="button"
-        class="touch-btn rounded-lg flex items-center justify-center"
-        style="color: var(--m-fg);"
-        aria-label="插入图片"
-        onclick={() => fileInputEl?.click()}
-      >
-        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-          <rect x="3" y="3" width="18" height="18" rx="2" />
-          <circle cx="8.5" cy="8.5" r="1.5" />
-          <polyline points="21 15 16 10 5 21" />
-        </svg>
-      </button>
+          <!-- Row 2: Inline Styles + Close -->
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] font-bold flex items-center justify-center"
+              style="background: var(--m-hover); color: var(--m-fg);"
+              aria-label="加粗"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyInlineStyle('bold')}
+            >
+              B
+            </button>
+            <button
+              type="button"
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] italic flex items-center justify-center"
+              style="background: var(--m-hover); color: var(--m-fg);"
+              aria-label="斜体"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyInlineStyle('italic')}
+            >
+              I
+            </button>
+            <button
+              type="button"
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] underline flex items-center justify-center"
+              style="background: var(--m-hover); color: var(--m-fg);"
+              aria-label="下划线"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyInlineStyle('underline')}
+            >
+              U
+            </button>
+            <button
+              type="button"
+              class="flex-1 min-h-[40px] rounded-lg text-[15px] line-through flex items-center justify-center"
+              style="background: var(--m-hover); color: var(--m-fg);"
+              aria-label="删除线"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyInlineStyle('strikeThrough')}
+            >
+              S
+            </button>
+            <button
+              type="button"
+              class="flex-1 min-h-[40px] rounded-lg text-[13px] font-mono flex items-center justify-center"
+              style="background: var(--m-hover); color: var(--m-fg);"
+              aria-label="等宽代码"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applyInlineStyle('code')}
+            >
+              &lt;/&gt;
+            </button>
+            <button
+              type="button"
+              class="w-10 min-h-[40px] rounded-lg flex items-center justify-center shrink-0"
+              style="color: var(--m-muted);"
+              aria-label="收起格式面板"
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => (showFormatBar = false)}
+            >
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      {/if}
 
-      <button
-        type="button"
-        disabled={!canUndo}
-        class="touch-btn rounded-lg flex items-center justify-center disabled:opacity-35"
-        style="color: var(--m-muted);"
-        aria-label="撤销"
-        onmousedown={(e) => e.preventDefault()}
-        onclick={undo}
+      <!-- Mobile Quick Table Preset Sheet -->
+      {#if mobileTablePickerOpen}
+        <div
+          data-keep-draft="true"
+          class="mobile-sheet-enter border-t px-3 py-2.5 flex items-center justify-between gap-2 shadow-[0_-6px_20px_-8px_rgba(0,0,0,0.12)]"
+          style="background: var(--m-card); border-color: var(--m-border);"
+        >
+          <span class="text-xs font-medium shrink-0" style="color: var(--m-muted);">插入表格</span>
+          <div class="flex items-center gap-1.5 overflow-x-auto mobile-no-scrollbar">
+            {#each [
+              { rows: 2, cols: 2 },
+              { rows: 3, cols: 3 },
+              { rows: 3, cols: 4 },
+              { rows: 4, cols: 4 },
+            ] as preset (`${preset.rows}x${preset.cols}`)}
+              <button
+                type="button"
+                class="shrink-0 min-h-[38px] px-3 rounded-lg text-[13px] font-medium tabular-nums transition-colors"
+                style="background: var(--m-hover); color: var(--m-fg);"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => {
+                  mobileTablePickerOpen = false;
+                  insertTable(preset.rows, preset.cols);
+                }}
+              >
+                {preset.rows} × {preset.cols}
+              </button>
+            {/each}
+          </div>
+          <button
+            type="button"
+            class="w-9 min-h-[38px] rounded-lg flex items-center justify-center shrink-0"
+            style="color: var(--m-muted);"
+            aria-label="取消插入表格"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => (mobileTablePickerOpen = false)}
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      {/if}
+
+      <!-- Quick-Format Accessory Bar -->
+      <div
+        class="border-t px-1.5 py-1 flex items-center justify-between gap-0.5 overflow-x-auto mobile-no-scrollbar text-sm"
+        style="background: var(--m-sidebar); border-color: var(--m-border);"
       >
-        <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-          <polyline points="9 14 4 9 9 4" />
-          <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
-        </svg>
-      </button>
+        <button
+          type="button"
+          class="touch-btn shrink-0 px-2.5 rounded-lg font-semibold flex items-center justify-center transition-colors"
+          style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-fg)'};"
+          aria-label="排版格式"
+          aria-expanded={showFormatBar}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => {
+            mobileTablePickerOpen = false;
+            showFormatBar = !showFormatBar;
+          }}
+        >
+          Aa
+        </button>
+
+        <button
+          type="button"
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center transition-colors"
+          style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-fg)'};"
+          aria-label="待办清单"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => setActiveBlockType('todo')}
+        >
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M8.5 12.5l2.2 2.2 4.8-5.2" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="touch-btn shrink-0 rounded-lg font-bold flex items-center justify-center"
+          style="color: var(--m-fg);"
+          aria-label="加粗"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => applyInlineStyle('bold')}
+        >
+          B
+        </button>
+
+        <button
+          type="button"
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center transition-colors"
+          style="background: {mobileTablePickerOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {mobileTablePickerOpen ? 'var(--m-accent)' : 'var(--m-fg)'};"
+          aria-label="插入表格"
+          aria-expanded={mobileTablePickerOpen}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => {
+            showFormatBar = false;
+            mobileTablePickerOpen = !mobileTablePickerOpen;
+          }}
+        >
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="3" y1="10" x2="21" y2="10" />
+            <line x1="3" y1="15" x2="21" y2="15" />
+            <line x1="9" y1="4" x2="9" y2="20" />
+            <line x1="15" y1="4" x2="15" y2="20" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center"
+          style="color: var(--m-fg);"
+          aria-label="插入图片"
+          onclick={() => fileInputEl?.click()}
+        >
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <circle cx="8.5" cy="8.5" r="1.5" />
+            <polyline points="21 15 16 10 5 21" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          disabled={!canUndo}
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center disabled:opacity-30"
+          style="color: var(--m-muted);"
+          aria-label="撤销"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={undo}
+        >
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <polyline points="9 14 4 9 9 4" />
+            <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          disabled={!canRedo}
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center disabled:opacity-30"
+          style="color: var(--m-muted);"
+          aria-label="重做"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={redo}
+        >
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <polyline points="15 14 20 9 15 4" />
+            <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
+          </svg>
+        </button>
+
+        <span class="shrink-0 w-px h-5 mx-0.5" style="background: var(--m-border);"></span>
+
+        <button
+          type="button"
+          class="touch-btn shrink-0 rounded-lg flex items-center justify-center"
+          style="color: var(--m-muted);"
+          aria-label="收起键盘"
+          onclick={() => {
+            showFormatBar = false;
+            mobileTablePickerOpen = false;
+            dismissMobileKeyboard();
+          }}
+        >
+          <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+        </button>
+      </div>
     </div>
   {/if}
 

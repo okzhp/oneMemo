@@ -183,7 +183,7 @@
   }}
 >
   <div
-    class="rounded-2xl border p-5"
+    class="rounded-2xl border p-5 max-h-[calc(100dvh-32px)] overflow-y-auto thin-scroll"
     style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
   >
     <!-- Header -->
@@ -203,11 +203,11 @@
         >
           <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
         </svg>
-        <h2 id="sync-dialog-title" class="text-sm font-semibold truncate">云端同步</h2>
+        <h2 id="sync-dialog-title" class="text-[15px] min-[560px]:text-sm font-semibold truncate">云端同步</h2>
       </div>
       <button
         type="button"
-        class="p-1.5 rounded-lg transition-opacity hover:opacity-75"
+        class="p-2 min-[560px]:p-1.5 rounded-lg transition-opacity hover:opacity-75"
         style="color: var(--m-muted);"
         aria-label="关闭云端同步弹窗"
         onclick={close}
@@ -220,13 +220,13 @@
     </div>
 
     {#if !isNative}
-      <p class="text-xs leading-relaxed mb-4" style="color: var(--m-muted);">
+      <p class="text-sm min-[560px]:text-xs leading-relaxed mb-4" style="color: var(--m-muted);">
         当前处于浏览器预览模式。请在 macOS、Windows、iOS 或 Android 客户端中连接自建同步服务器以启用多端实时同步。
       </p>
       <div class="flex justify-end">
         <button
           type="button"
-          class="px-3.5 py-1.5 rounded-lg border text-xs font-medium"
+          class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium"
           style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           onclick={close}
         >
@@ -236,7 +236,7 @@
     {:else if status.configured}
       <!-- Logged-In Sync Status Panel -->
       <div
-        class="rounded-xl border p-3.5 space-y-2.5 text-xs mb-4"
+        class="rounded-xl border p-3.5 space-y-2.5 text-[13px] min-[560px]:text-xs mb-4"
         style="background: var(--m-bg); border-color: var(--m-border);"
       >
         <div class="flex items-center justify-between gap-2">
@@ -254,7 +254,7 @@
 
         <div class="flex items-center justify-between gap-3">
           <span class="shrink-0" style="color: var(--m-muted);">服务器</span>
-          <span class="truncate font-mono text-[11px]" style="color: var(--m-fg);">
+          <span class="truncate font-mono text-xs min-[560px]:text-[11px]" style="color: var(--m-fg);">
             {status.server_url}
           </span>
         </div>
@@ -289,7 +289,7 @@
         </p>
       {/if}
 
-      <p class="text-[11px] leading-relaxed mb-4" style="color: var(--m-muted);">
+      <p class="text-xs min-[560px]:text-[11px] leading-relaxed mb-4" style="color: var(--m-muted);">
         退出登录仅断开云端连接，本机所有备忘录与文件夹均会完整保留。
       </p>
 
@@ -297,7 +297,7 @@
         <button
           type="button"
           disabled={submitting}
-          class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
+          class="px-3.5 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
           style="background: transparent; border-color: var(--m-border); color: var(--m-danger);"
           onclick={() => void handleLogout()}
         >
@@ -307,7 +307,7 @@
         <button
           type="button"
           disabled={syncingNow || status.state === 'syncing'}
-          class="px-3.5 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
+          class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
           style="background: var(--m-accent); color: #ffffff;"
           onclick={() => void handleSyncNow()}
         >
@@ -317,7 +317,7 @@
     {:else}
       <!-- Logged-Out Login / Register Form -->
       <div
-        class="grid grid-cols-2 p-0.5 rounded-xl border mb-4 text-xs"
+        class="grid grid-cols-2 p-0.5 rounded-xl border mb-4 text-sm min-[560px]:text-xs"
         style="background: var(--m-bg); border-color: var(--m-border);"
         role="tablist"
         aria-label="登录或注册"
@@ -326,7 +326,7 @@
           type="button"
           role="tab"
           aria-selected={mode === 'login'}
-          class="py-1.5 rounded-[10px] font-medium transition-colors"
+          class="py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
           style="background: {mode === 'login' ? 'var(--m-card)' : 'transparent'}; color: {mode === 'login' ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={() => {
             mode = 'login';
@@ -339,7 +339,7 @@
           type="button"
           role="tab"
           aria-selected={mode === 'register'}
-          class="py-1.5 rounded-[10px] font-medium transition-colors"
+          class="py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
           style="background: {mode === 'register' ? 'var(--m-card)' : 'transparent'}; color: {mode === 'register' ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={() => {
             mode = 'register';
@@ -352,7 +352,7 @@
 
       <form class="space-y-3" onsubmit={(e) => void handleSubmit(e)}>
         <div>
-          <label for="sync-server-url" class="block text-xs font-medium mb-1" style="color: var(--m-muted);">
+          <label for="sync-server-url" class="block text-[13px] min-[560px]:text-xs font-medium mb-1" style="color: var(--m-muted);">
             服务器地址
           </label>
           <input
@@ -367,18 +367,18 @@
             placeholder="https://memo.example.com"
             bind:value={serverUrl}
             onblur={() => void probeServerHealth()}
-            class="w-full px-3 py-2 rounded-xl border text-xs outline-none transition-colors"
+            class="w-full px-3 py-2.5 min-[560px]:py-2 rounded-xl border text-base min-[560px]:text-xs outline-none transition-colors"
             style="background: var(--m-bg); border-color: var(--m-border); color: var(--m-fg);"
           />
           {#if serverHealth}
-            <p class="mt-1 text-[11px]" style="color: var(--m-success);">
+            <p class="mt-1 text-xs min-[560px]:text-[11px]" style="color: var(--m-success);">
               服务器已连通 (v{serverHealth.version}){serverHealth.invite_code_required ? ' · 注册需填写邀请码' : ''}
             </p>
           {/if}
         </div>
 
         <div>
-          <label for="sync-email" class="block text-xs font-medium mb-1" style="color: var(--m-muted);">
+          <label for="sync-email" class="block text-[13px] min-[560px]:text-xs font-medium mb-1" style="color: var(--m-muted);">
             邮箱
           </label>
           <input
@@ -391,13 +391,13 @@
             required
             placeholder="you@example.com"
             bind:value={email}
-            class="w-full px-3 py-2 rounded-xl border text-xs outline-none transition-colors"
+            class="w-full px-3 py-2.5 min-[560px]:py-2 rounded-xl border text-base min-[560px]:text-xs outline-none transition-colors"
             style="background: var(--m-bg); border-color: var(--m-border); color: var(--m-fg);"
           />
         </div>
 
         <div>
-          <label for="sync-password" class="block text-xs font-medium mb-1" style="color: var(--m-muted);">
+          <label for="sync-password" class="block text-[13px] min-[560px]:text-xs font-medium mb-1" style="color: var(--m-muted);">
             密码{mode === 'register' ? '（至少 8 位）' : ''}
           </label>
           <div class="relative flex items-center">
@@ -411,12 +411,12 @@
               required
               placeholder="输入密码"
               bind:value={password}
-              class="w-full pl-3 pr-12 py-2 rounded-xl border text-xs outline-none transition-colors"
+              class="w-full pl-3 pr-14 min-[560px]:pr-12 py-2.5 min-[560px]:py-2 rounded-xl border text-base min-[560px]:text-xs outline-none transition-colors"
               style="background: var(--m-bg); border-color: var(--m-border); color: var(--m-fg);"
             />
             <button
               type="button"
-              class="absolute right-2 px-1.5 py-1 text-[11px] rounded hover:opacity-80"
+              class="absolute right-2 px-2 py-1.5 min-[560px]:px-1.5 min-[560px]:py-1 text-xs min-[560px]:text-[11px] rounded hover:opacity-80"
               style="color: var(--m-muted);"
               aria-label={showPassword ? '隐藏密码' : '显示密码'}
               onclick={() => (showPassword = !showPassword)}
@@ -428,7 +428,7 @@
 
         {#if mode === 'register'}
           <div>
-            <label for="sync-invite-code" class="block text-xs font-medium mb-1" style="color: var(--m-muted);">
+            <label for="sync-invite-code" class="block text-[13px] min-[560px]:text-xs font-medium mb-1" style="color: var(--m-muted);">
               邀请码{serverHealth?.invite_code_required ? '（必填）' : '（可选）'}
             </label>
             <input
@@ -441,7 +441,7 @@
               required={Boolean(serverHealth?.invite_code_required)}
               placeholder="若服务端开启邀请码则填写"
               bind:value={inviteCode}
-              class="w-full px-3 py-2 rounded-xl border text-xs outline-none transition-colors"
+              class="w-full px-3 py-2.5 min-[560px]:py-2 rounded-xl border text-base min-[560px]:text-xs outline-none transition-colors"
               style="background: var(--m-bg); border-color: var(--m-border); color: var(--m-fg);"
             />
           </div>
@@ -457,14 +457,14 @@
           </p>
         {/if}
 
-        <p class="text-[11px] leading-relaxed" style="color: var(--m-muted);">
+        <p class="text-xs min-[560px]:text-[11px] leading-relaxed" style="color: var(--m-muted);">
           首次登录会自动合并本机已有离线备忘录，确保本地数据零丢失。
         </p>
 
         <div class="pt-1 flex items-center justify-end gap-2">
           <button
             type="button"
-            class="px-3 py-1.5 rounded-lg border text-xs font-medium transition-opacity hover:opacity-85"
+            class="px-4 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-85"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
             onclick={close}
           >
@@ -473,7 +473,7 @@
           <button
             type="submit"
             disabled={submitting}
-            class="px-4 py-1.5 rounded-lg text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
+            class="px-4 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
             style="background: var(--m-accent); color: #ffffff;"
           >
             {submitting

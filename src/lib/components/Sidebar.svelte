@@ -356,6 +356,28 @@
             ? `云端同步 · 离线待同步 (${syncStatus.pending_count})`
             : '云端同步 · 已同步'
   );
+  // 移动端抽屉左滑关闭手势
+  let drawerTouchStartX: number | null = null;
+  let drawerTouchStartY = 0;
+
+  function handleDrawerTouchStart(e: TouchEvent): void {
+    if (canInline || !drawerOpen || e.touches.length !== 1) {
+      drawerTouchStartX = null;
+      return;
+    }
+    drawerTouchStartX = e.touches[0].clientX;
+    drawerTouchStartY = e.touches[0].clientY;
+  }
+
+  function handleDrawerTouchEnd(e: TouchEvent): void {
+    if (drawerTouchStartX === null || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - drawerTouchStartX;
+    const dy = Math.abs(e.changedTouches[0].clientY - drawerTouchStartY);
+    drawerTouchStartX = null;
+    if (dx < -56 && Math.abs(dx) > dy * 1.4) {
+      onCloseMobile();
+    }
+  }
 </script>
 
 <input
@@ -387,18 +409,23 @@
 <div
   class="{canInline
     ? 'relative h-full shrink-0 sidebar-shell-inline'
-    : 'fixed inset-y-0 left-0 z-40 h-full w-[224px] sidebar-drawer'}"
+    : 'fixed inset-y-0 left-0 z-40 h-full w-[min(82vw,304px)] min-[560px]:w-[224px] sidebar-drawer'}"
   class:sidebar-collapsed={canInline && !inlineOpen}
   class:sidebar-resizing={canInline && resizing}
   class:open={!canInline && drawerOpen}
   inert={canInline ? !inlineOpen : !drawerOpen}
 >
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <aside
-    class="{canInline ? 'pane-sidebar-inline' : 'w-[224px] shadow-2xl'} h-full flex flex-col border-r"
+    class="{canInline
+      ? 'pane-sidebar-inline'
+      : 'w-[min(82vw,304px)] min-[560px]:w-[224px] rounded-r-2xl min-[560px]:rounded-none mobile-drawer-safe shadow-2xl'} h-full flex flex-col border-r"
     style="background: var(--m-sidebar); border-color: var(--m-border);"
+    ontouchstart={handleDrawerTouchStart}
+    ontouchend={handleDrawerTouchEnd}
   >
   <!-- Brand & Theme Toggle -->
-  <div class="h-12 px-3 flex items-center justify-between gap-2 shrink-0">
+  <div class="h-13 min-[560px]:h-12 px-3.5 min-[560px]:px-3 flex items-center justify-between gap-2 shrink-0">
     <div class="flex items-center min-w-0">
       <BrandLogo class="h-7 w-auto shrink-0" />
     </div>
@@ -459,10 +486,10 @@
   </div>
 
   <!-- Smart Views -->
-  <nav class="px-2.5 space-y-0.5" aria-label="智能分类">
+  <nav class="px-3 min-[560px]:px-2.5 space-y-0.5" aria-label="智能分类">
     <button
       type="button"
-      class="w-full px-2.5 py-2 rounded-lg flex items-center justify-between text-sm transition-colors"
+      class="w-full min-h-[44px] min-[560px]:min-h-0 px-3 min-[560px]:px-2.5 py-2.5 min-[560px]:py-2 rounded-xl min-[560px]:rounded-lg flex items-center justify-between text-[15px] min-[560px]:text-sm transition-colors"
       style="background: {activeNav === 'all' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'all' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'all' ? '500' : '400'};"
       onclick={() => onSelectNav('all')}
     >
@@ -481,12 +508,12 @@
     <span class="text-[13px] font-medium" style="color: var(--m-muted);">文件夹</span>
     <button
       type="button"
-      class="p-1 rounded-md transition-colors hover:opacity-80"
+      class="p-2 min-[560px]:p-1 -mr-1 min-[560px]:mr-0 rounded-lg min-[560px]:rounded-md transition-colors hover:opacity-80"
       style="color: var(--m-muted);"
       aria-label="新建文件夹"
       onclick={openAddFolder}
     >
-      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <svg aria-hidden="true" width="17" height="17" class="min-[560px]:w-4 min-[560px]:h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <line x1="12" y1="5" x2="12" y2="19" />
         <line x1="5" y1="12" x2="19" y2="12" />
       </svg>
@@ -614,7 +641,7 @@
       {:else}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="rounded-lg flex items-center justify-between text-sm transition-colors select-none"
+          class="rounded-xl min-[560px]:rounded-lg flex items-center justify-between text-[15px] min-[560px]:text-sm transition-colors select-none"
           style="background: {activeNav === folder.id ? 'var(--m-active)' : hoveredFolderId === folder.id || menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: {activeNav === folder.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onmousedown={(e) => {
             if (e.button === 2) e.preventDefault();
@@ -629,7 +656,7 @@
         >
           <button
             type="button"
-            class="flex-1 min-w-0 px-2.5 py-2 flex items-center gap-2.5 text-left"
+            class="flex-1 min-w-0 min-h-[44px] min-[560px]:min-h-0 px-3 min-[560px]:px-2.5 py-2.5 min-[560px]:py-2 flex items-center gap-2.5 text-left"
             style="font-weight: {activeNav === folder.id ? '500' : '400'};"
             onclick={() => onSelectNav(folder.id)}
             ondblclick={() => startRenameFolder(folder)}
@@ -656,7 +683,7 @@
               type="button"
               class="{hoveredFolderId === folder.id || menuFolder?.id === folder.id
                 ? 'opacity-100 pointer-events-auto'
-                : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} p-1 rounded"
+                : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} p-2 min-[560px]:p-1 rounded-lg min-[560px]:rounded"
               style="background: {menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: var(--m-muted);"
               aria-label="文件夹 {folder.name} 更多操作"
               aria-expanded={menuFolder?.id === folder.id}
@@ -677,6 +704,38 @@
         </div>
       {/if}
     {/each}
+  </div>
+
+  <!-- Mobile-Only Explicit Cloud Sync Status Row (Touch devices cannot hover tooltips) -->
+  <div class="min-[560px]:hidden px-3 pb-2 shrink-0">
+    <button
+      type="button"
+      class="w-full min-h-[44px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs transition-colors"
+      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+      onclick={onOpenSyncDialog}
+    >
+      <span class="flex items-center gap-2 min-w-0">
+        <span
+          aria-hidden="true"
+          class="w-2 h-2 rounded-full shrink-0"
+          style="background: {syncDotColor || 'var(--m-muted)'};"
+        ></span>
+        <span class="truncate font-medium">
+          {syncStatus.configured ? (syncStatus.email ?? '云端同步') : '连接云端同步'}
+        </span>
+      </span>
+      <span class="shrink-0 text-[11px]" style="color: var(--m-muted);">
+        {!syncStatus.configured
+          ? '未登录'
+          : syncStatus.state === 'syncing'
+            ? '同步中…'
+            : syncStatus.state === 'error'
+              ? '异常'
+              : syncStatus.state === 'offline' || syncStatus.pending_count > 0
+                ? `待同步 ${syncStatus.pending_count}`
+                : '已同步'}
+      </span>
+    </button>
   </div>
 
   <!-- Bottom Utility Bar: Backup Export/Import (Left) & Trash (Right) -->
