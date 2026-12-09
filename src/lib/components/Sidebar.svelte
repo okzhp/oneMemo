@@ -433,7 +433,7 @@
     <div class="flex items-center gap-0.5 shrink-0">
       <button
         type="button"
-        class="touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg transition-colors hover:opacity-80"
         style="color: var(--m-muted);"
         aria-label="切换外观主题（当前：{themeLabel}）"
         onclick={(e) => {
@@ -817,9 +817,9 @@
         </span>
       </div>
 
-      <!-- Cloud Sync Status Trigger -->
+      <!-- Cloud Sync Status Trigger (Desktop; mobile uses explicit sync status card above) -->
       <div
-        class="relative icon-tooltip-group"
+        class="hidden min-[560px]:block relative icon-tooltip-group"
         class:tooltip-dismissed={backupTooltipDismissed}
       >
         <button
@@ -862,6 +862,44 @@
           {syncTip}
         </span>
       </div>
+
+      <!-- Mobile-Only Theme Toggle in Bottom Utility Bar -->
+      <button
+        type="button"
+        class="min-[560px]:hidden touch-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        style="color: var(--m-muted);"
+        aria-label="切换外观主题（当前：{themeLabel}）"
+        onclick={(e) => {
+          const rect = (e.currentTarget as HTMLButtonElement).getBoundingClientRect();
+          onCycleTheme({
+            x: rect.left + rect.width / 2,
+            y: rect.top + rect.height / 2,
+          });
+        }}
+      >
+        {#if theme === 'light'}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <line x1="12" y1="2" x2="12" y2="4.5" />
+            <line x1="12" y1="19.5" x2="12" y2="22" />
+            <line x1="4.93" y1="4.93" x2="6.7" y2="6.7" />
+            <line x1="17.3" y1="17.3" x2="19.07" y2="19.07" />
+            <line x1="2" y1="12" x2="4.5" y2="12" />
+            <line x1="19.5" y1="12" x2="22" y2="12" />
+            <line x1="4.93" y1="19.07" x2="6.7" y2="17.3" />
+            <line x1="17.3" y1="6.7" x2="19.07" y2="4.93" />
+          </svg>
+        {:else if theme === 'dark'}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        {:else}
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none" />
+          </svg>
+        {/if}
+      </button>
     </div>
 
     <div

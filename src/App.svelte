@@ -267,6 +267,9 @@
   });
 
   const allCount = $derived(allNotes.filter((n) => n.deleted_at === null).length);
+  const uncategorizedCount = $derived(
+    allNotes.filter((n) => n.deleted_at === null && n.folder_id === null).length
+  );
   const trashCount = $derived(allNotes.filter((n) => n.deleted_at !== null).length);
 
   const folderCounts = $derived.by(() => {
@@ -687,6 +690,7 @@
     allNotes = [...activeList, ...trashedList];
     if (
       activeNav !== 'all' &&
+      activeNav !== 'uncategorized' &&
       activeNav !== 'pinned' &&
       activeNav !== 'trash' &&
       !nextFolders.some((f) => f.id === activeNav)
@@ -703,11 +707,13 @@
         ? { trashed: true, search: searchQuery || undefined }
         : activeNav === 'pinned'
           ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
-          : activeNav === 'all'
+          : activeNav === 'all' || activeNav === 'uncategorized'
             ? { trashed: false, search: searchQuery || undefined }
             : { trashed: false, folder_id: activeNav, search: searchQuery || undefined };
 
-    visibleNotes = await memoApi.listNotes(query);
+    const fetched = await memoApi.listNotes(query);
+    visibleNotes =
+      activeNav === 'uncategorized' ? fetched.filter((n) => n.folder_id === null) : fetched;
     if (!preserveSelection || !visibleNotes.some((n) => n.id === activeNoteId)) {
       activeNoteId = visibleNotes[0]?.id ?? null;
     }
@@ -763,7 +769,12 @@
 
     prevNoteIdBeforeDraft = activeNoteId;
     const folderId =
-      activeNav !== 'all' && activeNav !== 'pinned' && activeNav !== 'trash' ? activeNav : null;
+      activeNav !== 'all' &&
+      activeNav !== 'uncategorized' &&
+      activeNav !== 'pinned' &&
+      activeNav !== 'trash'
+        ? activeNav
+        : null;
 
     const draft: Note = {
       id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1011,6 +1022,35 @@
     showToast(`已彻底删除 ${purgedCount} 条备忘录`);
   }
 
+  async function handleBatchSetPin(ids: string[], pinned: boolean): Promise<void> {
+    if (ids.length === 0) return;
+    let updatedCount = 0;
+
+    if (draftNote && ids.includes(draftNote.id) && draftNote.is_pinned !== pinned) {
+      draftNote = { ...draftNote, is_pinned: pinned };
+      updatedCount += 1;
+    }
+
+    const noteMap = new Map(allNotes.map((n) => [n.id, n]));
+    const toToggle = ids.filter((id) => {
+      if (id.startsWith('draft_')) return false;
+      const target = noteMap.get(id);
+      return target && target.deleted_at === null && target.is_pinned !== pinned;
+    });
+
+    for (const id of toToggle) {
+      await flushNoteSave(id);
+      await memoApi.togglePinNote(id);
+      updatedCount += 1;
+    }
+
+    noteListRef?.exitBatchMode();
+    await refreshAll(true);
+    if (updatedCount > 0) {
+      showToast(pinned ? `已置顶 ${updatedCount} 条备忘录` : `已取消置顶 ${updatedCount} 条备忘录`);
+    }
+  }
+
   async function handleCreateFolder(name: string, color: string | null): Promise<void> {
     try {
       const created = await memoApi.createFolder(name, color);
@@ -1239,7 +1279,7 @@
           ? { trashed: true, search: searchSnapshot || undefined }
           : navSnapshot === 'pinned'
             ? { trashed: false, pinned_only: true, search: searchSnapshot || undefined }
-            : navSnapshot === 'all'
+            : navSnapshot === 'all' || navSnapshot === 'uncategorized'
               ? { trashed: false, search: searchSnapshot || undefined }
               : { trashed: false, folder_id: navSnapshot, search: searchSnapshot || undefined };
 
@@ -1257,11 +1297,15 @@
         });
 
       let nextNav = activeNav;
-      let nextVisibleRaw = queriedVisible;
+      let nextVisibleRaw =
+        navSnapshot === 'uncategorized'
+          ? queriedVisible.filter((n) => n.folder_id === null)
+          : queriedVisible;
 
       // 若当前选中的文件夹已在其他端删除，平滑回退到全部备忘录
       if (
         nextNav !== 'all' &&
+        nextNav !== 'uncategorized' &&
         nextNav !== 'pinned' &&
         nextNav !== 'trash' &&
         !nextFolders.some((f) => f.id === nextNav)
@@ -1276,10 +1320,14 @@
             ? { trashed: true, search: searchQuery || undefined }
             : nextNav === 'pinned'
               ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
-              : nextNav === 'all'
+              : nextNav === 'all' || nextNav === 'uncategorized'
                 ? { trashed: false, search: searchQuery || undefined }
                 : { trashed: false, folder_id: nextNav, search: searchQuery || undefined };
-        nextVisibleRaw = await memoApi.listNotes(latestQuery);
+        const latestFetched = await memoApi.listNotes(latestQuery);
+        nextVisibleRaw =
+          nextNav === 'uncategorized'
+            ? latestFetched.filter((n) => n.folder_id === null)
+            : latestFetched;
       }
 
       const mergedAll = [...mergePending(activeList), ...mergePending(trashedList)];
@@ -1609,12 +1657,16 @@
       notes={displayedNotes}
       {folders}
       {activeNav}
+      {allCount}
+      {uncategorizedCount}
+      {folderCounts}
       {activeNoteId}
       {searchQuery}
       pinnedOpen={pinnedGroupOpen}
       onTogglePinnedOpen={() => {
         pinnedGroupOpen = !pinnedGroupOpen;
       }}
+      onSelectNav={handleSelectNav}
       onSearchChange={handleSearchChange}
       onSelectNote={(id) => {
         markSkipWindowClickEmptyCheck();
@@ -1640,6 +1692,7 @@
       onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
       onPurge={(id) => void requestPurge(id)}
+      onBatchSetPin={(ids, pinned) => void handleBatchSetPin(ids, pinned)}
       onBatchSoftDelete={(ids) => void requestBatchSoftDelete(ids)}
       onBatchRestore={(ids) => void handleBatchRestore(ids)}
       onBatchPurge={(ids) => void requestBatchPurge(ids)}

@@ -34,7 +34,7 @@ export interface NoteQuery {
   search?: string;
 }
 
-export type NavView = 'all' | 'pinned' | 'trash' | string;
+export type NavView = 'all' | 'uncategorized' | 'pinned' | 'trash' | string;
 export type ThemePreference = 'system' | 'light' | 'dark';
 
 export type TextBlockKind = 'h1' | 'h2' | 'h3' | 'p' | 'todo' | 'bullet' | 'numbered' | 'quote';

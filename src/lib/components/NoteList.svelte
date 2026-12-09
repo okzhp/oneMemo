@@ -6,10 +6,14 @@
     notes: Note[];
     folders: Folder[];
     activeNav: NavView;
+    allCount: number;
+    uncategorizedCount: number;
+    folderCounts: Record<string, number>;
     activeNoteId: string | null;
     searchQuery: string;
     pinnedOpen: boolean;
     onTogglePinnedOpen: () => void;
+    onSelectNav: (nav: NavView) => void;
     onSearchChange: (q: string) => void;
     onSelectNote: (id: string) => void;
     onCreateNote: () => void;
@@ -17,6 +21,7 @@
     onSoftDelete: (id: string) => void;
     onRestore: (id: string) => void;
     onPurge: (id: string) => void;
+    onBatchSetPin: (ids: string[], pinned: boolean) => void;
     onBatchSoftDelete: (ids: string[]) => void;
     onBatchRestore: (ids: string[]) => void;
     onBatchPurge: (ids: string[]) => void;
@@ -28,10 +33,14 @@
     notes,
     folders,
     activeNav,
+    allCount,
+    uncategorizedCount,
+    folderCounts,
     activeNoteId,
     searchQuery,
     pinnedOpen,
     onTogglePinnedOpen,
+    onSelectNav,
     onSearchChange,
     onSelectNote,
     onCreateNote,
@@ -39,6 +48,7 @@
     onSoftDelete,
     onRestore,
     onPurge,
+    onBatchSetPin,
     onBatchSoftDelete,
     onBatchRestore,
     onBatchPurge,
@@ -48,6 +58,7 @@
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchExpanded = $state(false);
+  let mobileNavMenuOpen = $state(false);
 
   // Batch multi-select state
   let batchMode = $state(false);
@@ -67,6 +78,8 @@
   function openNoteContextMenu(note: Note, e: MouseEvent): void {
     e.preventDefault();
     e.stopPropagation();
+    // 移动端长按用于直接触发多选模式，不弹出桌面端右键菜单
+    if (typeof window !== 'undefined' && window.innerWidth < 560) return;
     if (batchMode) return;
     window.getSelection()?.removeAllRanges();
 
@@ -136,6 +149,7 @@
   });
 
   export function focusSearch(): void {
+    mobileNavMenuOpen = false;
     if (batchMode) exitBatchMode();
     searchExpanded = true;
     requestAnimationFrame(() => {
@@ -151,6 +165,10 @@
   }
 
   export function dismissOverlays(): boolean {
+    if (mobileNavMenuOpen) {
+      mobileNavMenuOpen = false;
+      return true;
+    }
     if (contextNote) {
       closeNoteContextMenu();
       return true;
@@ -163,6 +181,7 @@
   }
 
   function enterBatchMode(initialId?: string): void {
+    mobileNavMenuOpen = false;
     closeNoteContextMenu();
     closeSearch(false);
     batchMode = true;
@@ -313,7 +332,10 @@
   }
 
   const activeFolder = $derived(
-    activeNav !== 'all' && activeNav !== 'pinned' && activeNav !== 'trash'
+    activeNav !== 'all' &&
+      activeNav !== 'uncategorized' &&
+      activeNav !== 'pinned' &&
+      activeNav !== 'trash'
       ? (folders.find((f) => f.id === activeNav) ?? null)
       : null
   );
@@ -323,13 +345,26 @@
       ? '最近删除'
       : activeNav === 'pinned'
         ? '置顶备忘录'
-        : activeFolder
-          ? activeFolder.name
-          : '全部备忘录'
+        : activeNav === 'uncategorized'
+          ? '未分类'
+          : activeFolder
+            ? activeFolder.name
+            : '全部备忘录'
   );
 
-  // 移动端左滑交互状态（跟手阻尼 + 阈值微振 + 弹性回弹，严格仅 <560px 生效）
+  const selectedNotes = $derived(notes.filter((n) => selectedIdSet.has(n.id)));
+
+  // 选中备忘录全置顶 -> 取消置顶；全未置顶 -> 置顶；混合选择 -> 不展示（取消）置顶
+  const batchPinAction = $derived.by((): 'pin' | 'unpin' | null => {
+    if (isTrash || selectedNotes.length === 0) return null;
+    if (selectedNotes.every((n) => n.is_pinned)) return 'unpin';
+    if (selectedNotes.every((n) => !n.is_pinned)) return 'pin';
+    return null;
+  });
+
+  // 移动端左滑 + 长按多选交互状态（严格仅 <560px 生效）
   const SWIPE_OPEN_THRESHOLD = 52;
+  const LONG_PRESS_MS = 420;
   let openSwipeNoteId = $state<string | null>(null);
   let dragSwipeNoteId = $state<string | null>(null);
   let dragSwipeOffset = $state(0);
@@ -343,6 +378,14 @@
   let swipeThresholdHapticFired = false;
   let swipeOverscrollHapticFired = false;
   let suppressClickAfterSwipeUntil = 0;
+  let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearLongPressTimer(): void {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
 
   function triggerMobileHaptic(): void {
     if (typeof window === 'undefined') return;
@@ -375,13 +418,15 @@
   }
 
   function handleSwipeTouchStart(note: Note, e: TouchEvent): void {
+    clearLongPressTimer();
     if (batchMode || typeof window === 'undefined' || window.innerWidth >= 560) return;
     if (e.touches.length !== 1) return;
     const touch = e.touches[0];
     // 避让系统左边缘返回手势区域
     if (touch.clientX < 28 && openSwipeNoteId !== note.id) return;
 
-    if (openSwipeNoteId && openSwipeNoteId !== note.id) {
+    const hadOtherOpen = Boolean(openSwipeNoteId && openSwipeNoteId !== note.id);
+    if (hadOtherOpen) {
       openSwipeNoteId = null;
     }
 
@@ -394,6 +439,22 @@
     swipeDirectionLocked = null;
     swipeThresholdHapticFired = swipeTouchBaseOffset >= SWIPE_OPEN_THRESHOLD;
     swipeOverscrollHapticFired = false;
+
+    // 移动端长按备忘录卡片直接触发多选模式（已左滑展开时不触发）
+    if (swipeTouchBaseOffset === 0 && !hadOtherOpen) {
+      const targetId = note.id;
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        if (batchMode || swipeDirectionLocked !== null) return;
+        swipeTouchLastTime = 0;
+        openSwipeNoteId = null;
+        dragSwipeNoteId = null;
+        dragSwipeOffset = 0;
+        suppressClickAfterSwipeUntil = performance.now() + 500;
+        triggerMobileHaptic();
+        enterBatchMode(targetId);
+      }, LONG_PRESS_MS);
+    }
   }
 
   function handleSwipeTouchMove(note: Note, e: TouchEvent): void {
@@ -402,6 +463,10 @@
     const touch = e.touches[0];
     const dx = touch.clientX - swipeTouchStartX;
     const dy = touch.clientY - swipeTouchStartY;
+
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      clearLongPressTimer();
+    }
 
     if (swipeDirectionLocked === null) {
       if (Math.abs(dx) < 7 && Math.abs(dy) < 7) return;
@@ -456,6 +521,7 @@
   }
 
   function handleSwipeTouchEnd(note: Note): void {
+    clearLongPressTimer();
     swipeTouchLastTime = 0;
     if (swipeDirectionLocked !== 'horizontal' || dragSwipeNoteId !== note.id) {
       swipeDirectionLocked = null;
@@ -553,8 +619,18 @@
               </svg>
             </button>
 
-            <!-- Mobile-Only Current View Title & Count (Zero Desktop Impact) -->
-            <div class="min-[560px]:hidden flex items-center gap-1.5 min-w-0 pl-0.5">
+            <!-- Mobile-Only Interactive Folder Switcher Title (Zero Desktop Impact) -->
+            <button
+              type="button"
+              class="min-[560px]:hidden flex items-center gap-1.5 min-w-0 px-1.5 py-1.5 -ml-0.5 rounded-xl transition-colors"
+              style="background: {mobileNavMenuOpen ? 'var(--m-hover)' : 'transparent'};"
+              aria-label="切换文件夹分类"
+              aria-expanded={mobileNavMenuOpen}
+              onclick={() => {
+                openSwipeNoteId = null;
+                mobileNavMenuOpen = !mobileNavMenuOpen;
+              }}
+            >
               {#if activeFolder?.color}
                 <span
                   aria-hidden="true"
@@ -570,14 +646,27 @@
                   {notes.length}
                 </span>
               {/if}
-            </div>
+              <svg
+                aria-hidden="true"
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                class="shrink-0 transition-transform duration-150 {mobileNavMenuOpen ? 'rotate-180' : ''}"
+                style="color: var(--m-muted);"
+              >
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </button>
           </div>
 
           <div class="flex items-center gap-0.5 min-[560px]:gap-1 shrink-0">
             {#if notes.length > 0}
               <button
                 type="button"
-                class="touch-btn flex items-center justify-center rounded-lg transition-colors"
+                class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg transition-colors"
                 style="color: var(--m-muted);"
                 aria-label="批量选择"
                 onclick={() => {
@@ -695,6 +784,120 @@
     </div>
   {/if}
 
+  <!-- Mobile-Only Folder Switcher Dropdown (全部备忘录 / 未分类 / 文件夹) -->
+  {#if mobileNavMenuOpen && !batchMode}
+    <button
+      type="button"
+      class="min-[560px]:hidden fixed inset-0 z-30 bg-black/20"
+      aria-label="关闭分类选择菜单"
+      onclick={() => (mobileNavMenuOpen = false)}
+    ></button>
+    <div
+      role="menu"
+      aria-label="选择备忘录分类"
+      class="min-[560px]:hidden mobile-sheet-enter absolute top-[54px] left-3 z-40 w-[min(256px,calc(100vw-24px))] max-h-[min(62dvh,380px)] overflow-y-auto thin-scroll rounded-2xl border p-1.5 shadow-2xl space-y-0.5 text-[15px]"
+      style="background: var(--m-card); border-color: var(--m-border);"
+    >
+      <button
+        type="button"
+        role="menuitemradio"
+        aria-checked={activeNav === 'all'}
+        class="w-full min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left transition-colors"
+        style="background: {activeNav === 'all' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'all' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'all' ? '500' : '400'};"
+        onclick={() => {
+          mobileNavMenuOpen = false;
+          onSelectNav('all');
+        }}
+      >
+        <span class="flex items-center gap-2.5 min-w-0">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" class="shrink-0">
+            <path d="M4 6h16M4 12h16M4 18h10" />
+          </svg>
+          <span class="truncate">全部备忘录</span>
+        </span>
+        <span class="flex items-center gap-1.5 shrink-0">
+          <span class="text-xs tabular-nums opacity-75">{allCount}</span>
+          {#if activeNav === 'all'}
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" style="color: var(--m-accent);">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          {/if}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitemradio"
+        aria-checked={activeNav === 'uncategorized'}
+        class="w-full min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left transition-colors"
+        style="background: {activeNav === 'uncategorized' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'uncategorized' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'uncategorized' ? '500' : '400'};"
+        onclick={() => {
+          mobileNavMenuOpen = false;
+          onSelectNav('uncategorized');
+        }}
+      >
+        <span class="flex items-center gap-2.5 min-w-0">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" class="shrink-0">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          <span class="truncate">未分类</span>
+        </span>
+        <span class="flex items-center gap-1.5 shrink-0">
+          <span class="text-xs tabular-nums opacity-75">{uncategorizedCount}</span>
+          {#if activeNav === 'uncategorized'}
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" style="color: var(--m-accent);">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+          {/if}
+        </span>
+      </button>
+
+      {#if folders.length > 0}
+        <div class="my-1 border-t" style="border-color: var(--m-border);"></div>
+        {#each folders as f (f.id)}
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={activeNav === f.id}
+            class="w-full min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left transition-colors"
+            style="background: {activeNav === f.id ? 'var(--m-active)' : 'transparent'}; color: {activeNav === f.id ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === f.id ? '500' : '400'};"
+            onclick={() => {
+              mobileNavMenuOpen = false;
+              onSelectNav(f.id);
+            }}
+          >
+            <span class="flex items-center gap-2.5 min-w-0">
+              <svg
+                aria-hidden="true"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill={f.color ? 'currentColor' : 'none'}
+                fill-opacity={f.color ? '0.2' : '0'}
+                stroke="currentColor"
+                stroke-width="1.9"
+                class="shrink-0"
+                style="color: {f.color ?? 'currentColor'};"
+              >
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span class="truncate">{f.name}</span>
+            </span>
+            <span class="flex items-center gap-1.5 shrink-0">
+              <span class="text-xs tabular-nums opacity-75">{folderCounts[f.id] ?? 0}</span>
+              {#if activeNav === f.id}
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" style="color: var(--m-accent);">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              {/if}
+            </span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
+
   {#if isTrash}
     <div class="mx-3.5 min-[560px]:mx-3 mb-2.5 min-[560px]:mb-2 px-3 py-2 rounded-xl min-[560px]:rounded-lg text-[13px]" style="background: var(--m-hover); color: var(--m-muted);">
       已删除的备忘录将在 30 天后自动永久清理。左滑卡片可快速恢复或彻底删除。
@@ -705,6 +908,7 @@
   <div
     class="flex-1 overflow-y-auto thin-scroll px-3 min-[560px]:px-2 pt-1 min-[560px]:pt-0 pb-28 min-[560px]:pb-4 space-y-2 min-[560px]:space-y-1"
     onscroll={() => {
+      clearLongPressTimer();
       if (contextNote) closeNoteContextMenu();
       if (openSwipeNoteId && !dragSwipeNoteId) openSwipeNoteId = null;
     }}
@@ -1106,7 +1310,7 @@
   <!-- Batch Action Bar -->
   {#if batchMode}
     <div
-      class="px-4 min-[560px]:px-3 py-3 min-[560px]:py-2.5 border-t flex items-center justify-between gap-2 shrink-0"
+      class="mobile-sheet-enter px-4 min-[560px]:px-3 py-3 min-[560px]:py-2.5 border-t flex items-center justify-between gap-2 shrink-0"
       style="background: var(--m-card); border-color: var(--m-border);"
     >
       <span class="text-sm min-[560px]:text-[13px] tabular-nums" style="color: var(--m-muted);">
@@ -1133,6 +1337,23 @@
             彻底删除
           </button>
         {:else}
+          {#if batchPinAction !== null}
+            <button
+              type="button"
+              class="min-[560px]:hidden px-4 py-2.5 rounded-xl text-sm font-medium inline-flex items-center gap-1.5 transition-opacity hover:opacity-85"
+              style="background: var(--m-accent-soft); color: var(--m-accent);"
+              onclick={() => {
+                triggerMobileHaptic();
+                onBatchSetPin([...selectedIds], batchPinAction === 'pin');
+              }}
+            >
+              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 17v5" />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+              <span>{batchPinAction === 'unpin' ? '取消置顶' : '置顶'}</span>
+            </button>
+          {/if}
           <button
             type="button"
             disabled={selectedCount === 0}
