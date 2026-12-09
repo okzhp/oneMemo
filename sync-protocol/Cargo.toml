@@ -1,0 +1,8 @@
+[package]
+name = "sync-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Shared sync protocol data structures for oneMemo client and sync-server"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

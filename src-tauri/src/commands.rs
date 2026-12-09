@@ -1,19 +1,24 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use sync_protocol::HealthResponse;
 use tauri::{AppHandle, Manager, State};
 
 use crate::db::Database;
 use crate::models::{
     Attachment, BackupBundle, CreateNoteInput, Folder, ImportSummary, Note, NoteQuery,
-    SaveAttachmentInput, UpdateNoteInput,
+    SaveAttachmentInput, SyncStatus, UpdateNoteInput,
 };
+use crate::sync::SyncEngine;
 
 pub struct AppState {
-    pub db: Mutex<Database>,
+    pub db: Arc<Mutex<Database>>,
+    pub sync: SyncEngine,
 }
 
-fn lock_db<'a>(state: &'a State<'_, AppState>) -> Result<std::sync::MutexGuard<'a, Database>, String> {
+fn lock_db<'a>(
+    state: &'a State<'_, AppState>,
+) -> Result<std::sync::MutexGuard<'a, Database>, String> {
     state
         .db
         .lock()
@@ -31,7 +36,9 @@ pub fn create_folder(
     name: String,
     color: Option<String>,
 ) -> Result<Folder, String> {
-    lock_db(&state)?.create_folder(&name, color.as_deref())
+    let created = lock_db(&state)?.create_folder(&name, color.as_deref())?;
+    state.sync.notify_local_change();
+    Ok(created)
 }
 
 #[tauri::command]
@@ -40,7 +47,9 @@ pub fn rename_folder(
     id: String,
     name: String,
 ) -> Result<Folder, String> {
-    lock_db(&state)?.rename_folder(&id, &name)
+    let updated = lock_db(&state)?.rename_folder(&id, &name)?;
+    state.sync.notify_local_change();
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -49,12 +58,16 @@ pub fn update_folder_color(
     id: String,
     color: Option<String>,
 ) -> Result<Folder, String> {
-    lock_db(&state)?.update_folder_color(&id, color.as_deref())
+    let updated = lock_db(&state)?.update_folder_color(&id, color.as_deref())?;
+    state.sync.notify_local_change();
+    Ok(updated)
 }
 
 #[tauri::command]
 pub fn delete_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_db(&state)?.delete_folder(&id)
+    lock_db(&state)?.delete_folder(&id)?;
+    state.sync.notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
@@ -72,7 +85,9 @@ pub fn create_note(
     state: State<'_, AppState>,
     input: CreateNoteInput,
 ) -> Result<Note, String> {
-    lock_db(&state)?.create_note(&input)
+    let created = lock_db(&state)?.create_note(&input)?;
+    state.sync.notify_local_change();
+    Ok(created)
 }
 
 #[tauri::command]
@@ -80,12 +95,16 @@ pub fn update_note(
     state: State<'_, AppState>,
     input: UpdateNoteInput,
 ) -> Result<Note, String> {
-    lock_db(&state)?.update_note(&input.id, &input.content)
+    let updated = lock_db(&state)?.update_note(&input.id, &input.content)?;
+    state.sync.notify_local_change();
+    Ok(updated)
 }
 
 #[tauri::command]
 pub fn toggle_pin_note(state: State<'_, AppState>, id: String) -> Result<Note, String> {
-    lock_db(&state)?.toggle_pin_note(&id)
+    let updated = lock_db(&state)?.toggle_pin_note(&id)?;
+    state.sync.notify_local_change();
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -94,27 +113,39 @@ pub fn move_note_folder(
     id: String,
     folder_id: Option<String>,
 ) -> Result<Note, String> {
-    lock_db(&state)?.move_note_folder(&id, folder_id.as_deref())
+    let updated = lock_db(&state)?.move_note_folder(&id, folder_id.as_deref())?;
+    state.sync.notify_local_change();
+    Ok(updated)
 }
 
 #[tauri::command]
 pub fn soft_delete_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_db(&state)?.soft_delete_note(&id)
+    lock_db(&state)?.soft_delete_note(&id)?;
+    state.sync.notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
 pub fn restore_note(state: State<'_, AppState>, id: String) -> Result<Note, String> {
-    lock_db(&state)?.restore_note(&id)
+    let restored = lock_db(&state)?.restore_note(&id)?;
+    state.sync.notify_local_change();
+    Ok(restored)
 }
 
 #[tauri::command]
 pub fn purge_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_db(&state)?.purge_note(&id)
+    lock_db(&state)?.purge_note(&id)?;
+    state.sync.notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
 pub fn empty_trash(state: State<'_, AppState>) -> Result<usize, String> {
-    lock_db(&state)?.empty_trash()
+    let count = lock_db(&state)?.empty_trash()?;
+    if count > 0 {
+        state.sync.notify_local_change();
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -122,7 +153,11 @@ pub fn batch_soft_delete_notes(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
-    lock_db(&state)?.batch_soft_delete_notes(&ids)
+    let count = lock_db(&state)?.batch_soft_delete_notes(&ids)?;
+    if count > 0 {
+        state.sync.notify_local_change();
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -130,12 +165,20 @@ pub fn batch_restore_notes(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
-    lock_db(&state)?.batch_restore_notes(&ids)
+    let count = lock_db(&state)?.batch_restore_notes(&ids)?;
+    if count > 0 {
+        state.sync.notify_local_change();
+    }
+    Ok(count)
 }
 
 #[tauri::command]
 pub fn batch_purge_notes(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
-    lock_db(&state)?.batch_purge_notes(&ids)
+    let count = lock_db(&state)?.batch_purge_notes(&ids)?;
+    if count > 0 {
+        state.sync.notify_local_change();
+    }
+    Ok(count)
 }
 
 #[tauri::command]
@@ -143,20 +186,24 @@ pub fn save_attachment(
     state: State<'_, AppState>,
     input: SaveAttachmentInput,
 ) -> Result<Attachment, String> {
-    lock_db(&state)?.save_attachment(&input)
+    let saved = lock_db(&state)?.save_attachment(&input)?;
+    state.sync.notify_local_change();
+    Ok(saved)
 }
 
 #[tauri::command]
-pub fn get_attachment(
+pub async fn get_attachment(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<Attachment>, String> {
-    lock_db(&state)?.get_attachment(&id)
+    state.sync.get_or_fetch_attachment(&id).await
 }
 
 #[tauri::command]
 pub fn delete_attachment(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    lock_db(&state)?.delete_attachment(&id)
+    lock_db(&state)?.delete_attachment(&id)?;
+    state.sync.notify_local_change();
+    Ok(())
 }
 
 #[tauri::command]
@@ -169,8 +216,64 @@ pub fn import_backup_json(
     state: State<'_, AppState>,
     bundle: BackupBundle,
 ) -> Result<ImportSummary, String> {
-    lock_db(&state)?.import_backup(&bundle)
+    let summary = lock_db(&state)?.import_backup(&bundle)?;
+    if summary.folders_imported > 0 || summary.notes_imported > 0 || summary.attachments_imported > 0
+    {
+        state.sync.notify_local_change();
+    }
+    Ok(summary)
 }
+
+// ---------------- Cloud Sync Commands ----------------
+
+#[tauri::command]
+pub fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, String> {
+    state.sync.get_status()
+}
+
+#[tauri::command]
+pub async fn sync_check_server(
+    state: State<'_, AppState>,
+    server_url: String,
+) -> Result<HealthResponse, String> {
+    state.sync.check_server(&server_url).await
+}
+
+#[tauri::command]
+pub async fn sync_register(
+    state: State<'_, AppState>,
+    server_url: String,
+    email: String,
+    password: String,
+    invite_code: Option<String>,
+) -> Result<SyncStatus, String> {
+    state
+        .sync
+        .register(&server_url, &email, &password, invite_code)
+        .await
+}
+
+#[tauri::command]
+pub async fn sync_login(
+    state: State<'_, AppState>,
+    server_url: String,
+    email: String,
+    password: String,
+) -> Result<SyncStatus, String> {
+    state.sync.login(&server_url, &email, &password).await
+}
+
+#[tauri::command]
+pub async fn sync_logout(state: State<'_, AppState>) -> Result<SyncStatus, String> {
+    state.sync.logout().await
+}
+
+#[tauri::command]
+pub async fn sync_now(state: State<'_, AppState>) -> Result<SyncStatus, String> {
+    state.sync.sync_now().await
+}
+
+// ---------------- File Export ----------------
 
 fn sanitize_export_filename(raw: &str) -> String {
     let cleaned: String = raw

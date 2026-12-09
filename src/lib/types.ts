@@ -94,3 +94,32 @@ export interface ImportSummary {
   notes_imported: number;
   attachments_imported: number;
 }
+
+export type SyncStateKind = 'disconnected' | 'idle' | 'syncing' | 'offline' | 'error';
+
+export interface SyncStatus {
+  configured: boolean;
+  state: SyncStateKind;
+  server_url: string | null;
+  email: string | null;
+  user_id: string | null;
+  device_id: string;
+  pending_count: number;
+  last_synced_at: number | null;
+  last_server_seq: number;
+  ws_connected: boolean;
+  last_error: string | null;
+}
+
+export interface SyncServerHealth {
+  status: string;
+  version: string;
+  allow_register: boolean;
+  invite_code_required: boolean;
+}
+
+export interface SyncUpdatedPayload {
+  pulled_folders: number;
+  pulled_notes: number;
+  conflicts: number;
+}

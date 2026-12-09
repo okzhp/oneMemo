@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { onMount, tick } from 'svelte';
   import { memoApi } from './lib/api';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import NoteEditor from './lib/components/NoteEditor.svelte';
   import NoteList from './lib/components/NoteList.svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
+  import SyncDialog from './lib/components/SyncDialog.svelte';
   import { extractNoteMeta, isNoteContentEmpty } from './lib/editor/markdown';
   import { downloadBackupBundle, parseBackupFile } from './lib/export';
   import { isMacPlatform } from './lib/platform';
@@ -14,7 +16,14 @@
     listenThemeStorageSync,
     resolveEffectiveTheme,
   } from './lib/theme';
-  import type { Folder, NavView, Note, ThemePreference } from './lib/types';
+  import type {
+    Folder,
+    NavView,
+    Note,
+    SyncStatus,
+    SyncUpdatedPayload,
+    ThemePreference,
+  } from './lib/types';
 
   const PANE_WIDTHS_KEY = 'onememo_pane_widths_v1';
   const MIN_SIDEBAR_WIDTH = 170;
@@ -133,13 +142,29 @@
   let noteEditorRef = $state<
     {
       adoptNoteId: (oldId: string, newId: string) => void;
+      syncExternalContent: (noteId: string, content: string) => void;
       focusTitle: () => void;
       openFind: () => void;
       dismissOverlays: () => boolean;
     } | undefined
   >(undefined);
   let cmdPaletteRef = $state<{ open: () => void } | undefined>(undefined);
+  let syncDialogRef = $state<{ open: () => void; close: () => void } | undefined>(undefined);
   let lastRootBackAt = 0;
+
+  let syncStatus = $state<SyncStatus>({
+    configured: false,
+    state: 'disconnected',
+    server_url: null,
+    email: null,
+    user_id: null,
+    device_id: '',
+    pending_count: 0,
+    last_synced_at: null,
+    last_server_seq: 0,
+    ws_connected: false,
+    last_error: null,
+  });
 
   // 窗口宽度不足三栏最小总宽 (750px) 时自动收起内联文件夹栏，保持「备忘录列表 + 编辑区」并排（对齐 Apple Notes）
   const canShowInlineSidebar = $derived(viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH);
@@ -1052,13 +1077,113 @@
     return true;
   }
 
+  // 收到远端云同步变更时无感刷新列表与当前打开的备忘录（不覆盖正在输入中的本地乐观态）
+  async function refreshAfterSync(): Promise<void> {
+    const [nextFolders, activeList, trashedList] = await Promise.all([
+      memoApi.listFolders(),
+      memoApi.listNotes({ trashed: false }),
+      memoApi.listNotes({ trashed: true }),
+    ]);
+
+    const mergePending = (list: Note[]) =>
+      list.map((n) => {
+        const pending = pendingSaves.get(n.id);
+        return pending ? { ...n, content: pending.content } : n;
+      });
+
+    folders = nextFolders;
+    allNotes = [...mergePending(activeList), ...mergePending(trashedList)];
+
+    // 若当前选中的文件夹已在其他端删除，平滑回退到全部备忘录
+    if (
+      activeNav !== 'all' &&
+      activeNav !== 'pinned' &&
+      activeNav !== 'trash' &&
+      !nextFolders.some((f) => f.id === activeNav)
+    ) {
+      activeNav = 'all';
+    }
+
+    const query =
+      activeNav === 'trash'
+        ? { trashed: true, search: searchQuery || undefined }
+        : activeNav === 'pinned'
+          ? { trashed: false, pinned_only: true, search: searchQuery || undefined }
+          : activeNav === 'all'
+            ? { trashed: false, search: searchQuery || undefined }
+            : { trashed: false, folder_id: activeNav, search: searchQuery || undefined };
+
+    visibleNotes = mergePending(await memoApi.listNotes(query));
+
+    if (activeNoteId && (!draftNote || draftNote.id !== activeNoteId)) {
+      const updatedActive =
+        visibleNotes.find((n) => n.id === activeNoteId) ??
+        allNotes.find((n) => n.id === activeNoteId) ??
+        null;
+      if (updatedActive) {
+        if (!pendingSaves.has(updatedActive.id) && !inflightSaves.has(updatedActive.id)) {
+          noteEditorRef?.syncExternalContent(updatedActive.id, updatedActive.content);
+        }
+      } else {
+        activeNoteId = visibleNotes[0]?.id ?? null;
+      }
+    }
+  }
+
   onMount(() => {
     applyThemePreference(theme);
     viewportWidth = window.innerWidth;
     void refreshAll(false);
+    void memoApi
+      .getSyncStatus()
+      .then((status) => {
+        syncStatus = status;
+      })
+      .catch(() => {
+        // ignore initial sync status read errors
+      });
 
     const hostWindow = window as Window & { __onememoHandleBack?: () => boolean };
     hostWindow.__onememoHandleBack = handleBackNavigation;
+
+    let unlistenSyncUpdated: UnlistenFn | null = null;
+    let unlistenSyncStatus: UnlistenFn | null = null;
+    let disposed = false;
+
+    if (memoApi.isNative()) {
+      void listen<SyncUpdatedPayload>('sync-updated', (event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        void refreshAfterSync();
+        if (payload.conflicts > 0) {
+          showToast(
+            `检测到离线冲突，已自动保留 ${payload.conflicts} 份冲突副本`,
+            '',
+            null,
+            5200
+          );
+        }
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlistenSyncUpdated = fn;
+      });
+
+      void listen<SyncStatus>('sync-status-changed', (event) => {
+        if (disposed) return;
+        syncStatus = event.payload;
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlistenSyncStatus = fn;
+      });
+    }
+
+    const onOnline = () => {
+      if (syncStatus.configured) {
+        void memoApi.syncNow().catch(() => {
+          // status updated via sync-status-changed event
+        });
+      }
+    };
 
     const stopStorageSync = listenThemeStorageSync((nextPref) => {
       theme = nextPref;
@@ -1170,8 +1295,12 @@
     window.addEventListener('touchstart', onTouchStart, { passive: true });
     window.addEventListener('touchend', onTouchEnd, { passive: true });
     window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      disposed = true;
+      unlistenSyncUpdated?.();
+      unlistenSyncStatus?.();
       if (hostWindow.__onememoHandleBack === handleBackNavigation) {
         delete hostWindow.__onememoHandleBack;
       }
@@ -1183,6 +1312,7 @@
       window.removeEventListener('touchstart', onTouchStart);
       window.removeEventListener('touchend', onTouchEnd);
       window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (vv) {
         vv.removeEventListener('resize', syncKeyboardOffset);
@@ -1214,6 +1344,7 @@
     {trashCount}
     {folderCounts}
     {theme}
+    {syncStatus}
     canInline={canShowInlineSidebar}
     inlineOpen={sidebarDesktopOpen}
     drawerOpen={mobileSidebarOpen}
@@ -1225,6 +1356,10 @@
     onDeleteFolder={(id) => void handleDeleteFolder(id)}
     onExportBackup={() => void handleExportBackup()}
     onImportBackupFile={(file) => void handleImportBackupFile(file)}
+    onOpenSyncDialog={() => {
+      mobileSidebarOpen = false;
+      syncDialogRef?.open();
+    }}
     onCycleTheme={cycleTheme}
     onCloseMobile={() => (mobileSidebarOpen = false)}
   />
@@ -1479,5 +1614,13 @@
         void refreshVisible(true);
       }
     }}
+  />
+
+  <SyncDialog
+    bind:this={syncDialogRef}
+    status={syncStatus}
+    onStatusChange={(next) => (syncStatus = next)}
+    onSyncedRefresh={refreshAfterSync}
+    onNotify={(msg) => showToast(msg)}
   />
 </div>

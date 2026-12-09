@@ -1,5 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Attachment, BackupBundle, Folder, ImportSummary, Note, NoteQuery } from './types';
+import type {
+  Attachment,
+  BackupBundle,
+  Folder,
+  ImportSummary,
+  Note,
+  NoteQuery,
+  SyncServerHealth,
+  SyncStatus,
+} from './types';
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -548,5 +557,79 @@ export const memoApi = {
       return invoke<string>('save_export_file', { filename, content });
     }
     return null;
+  },
+
+  // ---------- Cloud Sync Commands ----------
+
+  async getSyncStatus(): Promise<SyncStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SyncStatus>('get_sync_status');
+    }
+    return {
+      configured: false,
+      state: 'disconnected',
+      server_url: null,
+      email: null,
+      user_id: null,
+      device_id: 'web-preview',
+      pending_count: 0,
+      last_synced_at: null,
+      last_server_seq: 0,
+      ws_connected: false,
+      last_error: null,
+    };
+  },
+
+  async checkSyncServer(serverUrl: string): Promise<SyncServerHealth> {
+    if (isTauriRuntime()) {
+      return invoke<SyncServerHealth>('sync_check_server', { serverUrl });
+    }
+    throw new Error('云端同步仅在桌面端或移动端客户端中可用');
+  },
+
+  async syncRegister(input: {
+    serverUrl: string;
+    email: string;
+    password: string;
+    inviteCode?: string | null;
+  }): Promise<SyncStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SyncStatus>('sync_register', {
+        serverUrl: input.serverUrl,
+        email: input.email,
+        password: input.password,
+        inviteCode: input.inviteCode?.trim() || null,
+      });
+    }
+    throw new Error('云端同步仅在桌面端或移动端客户端中可用');
+  },
+
+  async syncLogin(input: {
+    serverUrl: string;
+    email: string;
+    password: string;
+  }): Promise<SyncStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SyncStatus>('sync_login', {
+        serverUrl: input.serverUrl,
+        email: input.email,
+        password: input.password,
+      });
+    }
+    throw new Error('云端同步仅在桌面端或移动端客户端中可用');
+  },
+
+  async syncLogout(): Promise<SyncStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SyncStatus>('sync_logout');
+    }
+    return this.getSyncStatus();
+  },
+
+  async syncNow(): Promise<SyncStatus> {
+    if (isTauriRuntime()) {
+      return invoke<SyncStatus>('sync_now');
+    }
+    throw new Error('云端同步仅在桌面端或移动端客户端中可用');
   },
 };

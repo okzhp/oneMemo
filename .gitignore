@@ -11,6 +11,10 @@ dist
 
 # Rust / Tauri
 src-tauri/target
+sync-protocol/target
+sync-server/target
+sync-server/data
+sync-server/.env
 src-tauri/gen/android/.gradle
 src-tauri/gen/android/app/build
 src-tauri/gen/apple/build

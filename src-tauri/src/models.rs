@@ -87,3 +87,60 @@ pub struct ImportSummary {
     pub notes_imported: usize,
     pub attachments_imported: usize,
 }
+
+/// 云端同步状态（供前端侧边栏图标与同步弹窗展示）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncStatus {
+    pub configured: bool,
+    /// disconnected | idle | syncing | offline | error
+    pub state: String,
+    pub server_url: Option<String>,
+    pub email: Option<String>,
+    pub user_id: Option<String>,
+    pub device_id: String,
+    pub pending_count: usize,
+    pub last_synced_at: Option<i64>,
+    pub last_server_seq: i64,
+    pub ws_connected: bool,
+    pub last_error: Option<String>,
+}
+
+/// 云端同步完成后推送给前端的事件载荷（sync-updated）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncUpdatedPayload {
+    pub pulled_folders: usize,
+    pub pulled_notes: usize,
+    pub conflicts: usize,
+}
+
+/// 客户端持久化同步凭证与游标（仅后端内部使用）
+#[derive(Debug, Clone, Default)]
+pub struct SyncConfigState {
+    pub server_url: Option<String>,
+    pub user_id: Option<String>,
+    pub email: Option<String>,
+    pub device_id: String,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub last_server_seq: i64,
+    pub last_synced_at: Option<i64>,
+}
+
+impl SyncConfigState {
+    pub fn is_logged_in(&self) -> bool {
+        self.server_url.as_deref().is_some_and(|s| !s.is_empty())
+            && self.access_token.as_deref().is_some_and(|s| !s.is_empty())
+            && self.refresh_token.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// 尚未下载二进制的远端附件元信息（按需懒加载用）
+#[derive(Debug, Clone)]
+pub struct RemoteAttachmentMeta {
+    pub id: String,
+    pub note_id: String,
+    pub mime_type: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: i64,
+}

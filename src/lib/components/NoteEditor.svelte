@@ -174,6 +174,18 @@
     }
   }
 
+  export function syncExternalContent(noteId: string, content: string): void {
+    if (loadedNoteId !== noteId) return;
+    const nextBlocks = markdownToBlocks(content);
+    const nextMd = blocksToMarkdown(nextBlocks);
+    if (nextMd === currentMarkdown) return;
+    blocks = nextBlocks;
+    currentMarkdown = nextMd;
+    domRevision += 1;
+    selectedRange = null;
+    hydrateImages(nextBlocks);
+  }
+
   export function focusTitle(): void {
     if (!note || isTrash) return;
     selectedRange = null;

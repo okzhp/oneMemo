@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import { isImeConfirmEvent } from '../editor/ime';
   import { DEFAULT_FOLDER_COLOR, FOLDER_COLOR_PRESETS } from '../folderColors';
-  import type { Folder, NavView, ThemePreference } from '../types';
+  import type { Folder, NavView, SyncStatus, ThemePreference } from '../types';
   import BrandLogo from './BrandLogo.svelte';
 
   interface Props {
@@ -12,6 +12,7 @@
     trashCount: number;
     folderCounts: Record<string, number>;
     theme: ThemePreference;
+    syncStatus: SyncStatus;
     canInline: boolean;
     inlineOpen: boolean;
     drawerOpen: boolean;
@@ -23,6 +24,7 @@
     onDeleteFolder: (id: string) => void;
     onExportBackup: () => void;
     onImportBackupFile: (file: File) => void;
+    onOpenSyncDialog: () => void;
     onCycleTheme: (origin?: { x: number; y: number }) => void;
     onCloseMobile: () => void;
   }
@@ -34,6 +36,7 @@
     trashCount,
     folderCounts,
     theme,
+    syncStatus,
     canInline,
     inlineOpen,
     drawerOpen,
@@ -45,6 +48,7 @@
     onDeleteFolder,
     onExportBackup,
     onImportBackupFile,
+    onOpenSyncDialog,
     onCycleTheme,
     onCloseMobile,
   }: Props = $props();
@@ -327,6 +331,30 @@
 
   const themeLabel = $derived(
     theme === 'system' ? '跟随系统' : theme === 'light' ? '浅色模式' : '深色模式'
+  );
+
+  const syncDotColor = $derived(
+    !syncStatus.configured
+      ? ''
+      : syncStatus.state === 'error'
+        ? 'var(--m-danger)'
+        : syncStatus.state === 'syncing' ||
+            syncStatus.state === 'offline' ||
+            syncStatus.pending_count > 0
+          ? 'var(--m-accent)'
+          : 'var(--m-success)'
+  );
+
+  const syncTip = $derived(
+    !syncStatus.configured
+      ? '云端同步 · 未登录'
+      : syncStatus.state === 'syncing'
+        ? '云端同步 · 同步中…'
+        : syncStatus.state === 'error'
+          ? '云端同步 · 同步异常'
+          : syncStatus.state === 'offline' || syncStatus.pending_count > 0
+            ? `云端同步 · 离线待同步 (${syncStatus.pending_count})`
+            : '云端同步 · 已同步'
   );
 </script>
 
@@ -715,6 +743,52 @@
           style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
         >
           导入备份
+        </span>
+      </div>
+
+      <!-- Cloud Sync Status Trigger -->
+      <div
+        class="relative icon-tooltip-group"
+        class:tooltip-dismissed={backupTooltipDismissed}
+      >
+        <button
+          type="button"
+          class="touch-btn relative flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          style="color: {syncStatus.state === 'syncing' ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          aria-label={syncTip}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') backupTooltipDismissed = true;
+          }}
+          onclick={onOpenSyncDialog}
+        >
+          <svg
+            aria-hidden="true"
+            class:animate-pulse={syncStatus.state === 'syncing'}
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+          </svg>
+          {#if syncDotColor}
+            <span
+              aria-hidden="true"
+              class="absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-2"
+              style="background: {syncDotColor}; --tw-ring-color: var(--m-sidebar);"
+            ></span>
+          {/if}
+        </button>
+        <span
+          aria-hidden="true"
+          class="icon-hover-tooltip absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 px-2.5 py-1 rounded-lg border text-xs whitespace-nowrap shadow-md z-30"
+          style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+        >
+          {syncTip}
         </span>
       </div>
     </div>

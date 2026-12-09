@@ -22,7 +22,7 @@ pub fn now_ms() -> i64 {
 
 /// 本地 SQLite 存储引擎（WAL 模式 + FTS5 全文索引）
 pub struct Database {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Database {
@@ -81,8 +81,10 @@ impl Database {
                     name TEXT NOT NULL,
                     color TEXT,
                     sort_order INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
                     updated_at INTEGER NOT NULL,
-                    deleted_at INTEGER
+                    deleted_at INTEGER,
+                    encryption_version INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS notes (
@@ -93,6 +95,7 @@ impl Database {
                     version INTEGER NOT NULL DEFAULT 1,
                     updated_at INTEGER NOT NULL,
                     deleted_at INTEGER,
+                    encryption_version INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE SET NULL
                 );
 
@@ -104,13 +107,43 @@ impl Database {
                     width INTEGER,
                     height INTEGER,
                     created_at INTEGER NOT NULL,
+                    encryption_version INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
+                );
+
+                -- 云端同步配置、认证凭证与游标持久化表
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                -- 本地变更 Outbox 队列（按 entity_type + entity_id 合并去重，保留首次改动前 base_version）
+                CREATE TABLE IF NOT EXISTS sync_outbox (
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    op TEXT NOT NULL,
+                    base_version INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (entity_type, entity_id)
+                );
+
+                -- 已拉取元信息、待按需懒下载的云端图片附件索引
+                CREATE TABLE IF NOT EXISTS remote_attachments (
+                    id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    width INTEGER,
+                    height INTEGER,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_notes_folder ON notes(folder_id);
                 CREATE INDEX IF NOT EXISTS idx_notes_deleted ON notes(deleted_at);
                 CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id);
+                CREATE INDEX IF NOT EXISTS idx_sync_outbox_updated ON sync_outbox(updated_at ASC);
 
                 -- FTS5 索引表，用于英文词元及快速全文检索
                 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -122,26 +155,117 @@ impl Database {
             )
             .map_err(|e| format!("failed to run database migrations: {e}"))?;
 
-        // 兼容旧版数据库：自动补充 folders.color 列
-        self.ensure_folder_color_column()?;
+        // 兼容旧版数据库：自动平滑补充新增列，不丢失现有本地备忘录
+        self.ensure_column("folders", "color", "TEXT")?;
+        self.ensure_column("folders", "version", "INTEGER NOT NULL DEFAULT 1")?;
+        self.ensure_column("folders", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("notes", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("attachments", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_device_id()?;
         Ok(())
     }
 
-    fn ensure_folder_color_column(&self) -> Result<(), String> {
+    fn ensure_column(&self, table: &str, col_name: &str, col_def: &str) -> Result<(), String> {
+        let pragma = format!("PRAGMA table_info({table})");
         let mut stmt = self
             .conn
-            .prepare("PRAGMA table_info(folders)")
-            .map_err(|e| format!("failed to inspect folders table: {e}"))?;
-        let has_color = stmt
+            .prepare(&pragma)
+            .map_err(|e| format!("failed to inspect {table} table: {e}"))?;
+        let exists = stmt
             .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|e| format!("failed to read folders columns: {e}"))?
+            .map_err(|e| format!("failed to read {table} columns: {e}"))?
             .filter_map(Result::ok)
-            .any(|col| col == "color");
+            .any(|col| col == col_name);
 
-        if !has_color {
+        if !exists {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}");
             self.conn
-                .execute("ALTER TABLE folders ADD COLUMN color TEXT", [])
-                .map_err(|e| format!("failed to add color column to folders: {e}"))?;
+                .execute(&alter, [])
+                .map_err(|e| format!("failed to add {col_name} column to {table}: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn ensure_device_id(&self) -> Result<(), String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = 'device_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to read device_id: {e}"))?;
+        if existing.as_deref().is_none_or(str::is_empty) {
+            let new_id = Uuid::new_v4().to_string();
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO sync_state (key, value) VALUES ('device_id', ?1)",
+                    params![new_id],
+                )
+                .map_err(|e| format!("failed to persist device_id: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_user_mutated(&self) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('user_mutated', '1')",
+                [],
+            )
+            .map_err(|e| format!("failed to persist user_mutated flag: {e}"))?;
+        Ok(())
+    }
+
+    /// 将本地实体变更写入 sync_outbox（合并去重：保留首次修改前的 base_version 用于准确冲突检测）
+    pub(crate) fn enqueue_outbox(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        op: &str,
+        base_version: i64,
+    ) -> Result<(), String> {
+        let existing: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT op, base_version FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type, entity_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query sync_outbox: {e}"))?;
+
+        let ts = now_ms();
+        match existing {
+            // 尚未上传云端的离线新建实体被彻底删除时，直接移出队列即可，避免发送无效墓碑
+            Some((prev_op, 0)) if prev_op == "upsert" && op == "purge" => {
+                self.conn
+                    .execute(
+                        "DELETE FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+                        params![entity_type, entity_id],
+                    )
+                    .map_err(|e| format!("failed to remove cancelled outbox item: {e}"))?;
+            }
+            Some((_, prev_base)) => {
+                self.conn
+                    .execute(
+                        "UPDATE sync_outbox
+                         SET op = ?1, base_version = ?2, updated_at = ?3, retry_count = 0
+                         WHERE entity_type = ?4 AND entity_id = ?5",
+                        params![op, prev_base, ts, entity_type, entity_id],
+                    )
+                    .map_err(|e| format!("failed to coalesce sync_outbox item: {e}"))?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "INSERT INTO sync_outbox (entity_type, entity_id, op, base_version, updated_at, retry_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        params![entity_type, entity_id, op, base_version, ts],
+                    )
+                    .map_err(|e| format!("failed to insert sync_outbox item: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -310,7 +434,7 @@ impl Database {
         Ok(affected)
     }
 
-    fn upsert_fts(&self, note_id: &str, content: &str) -> Result<(), String> {
+    pub(crate) fn upsert_fts(&self, note_id: &str, content: &str) -> Result<(), String> {
         self.delete_fts(note_id)?;
         self.conn
             .execute(
@@ -321,11 +445,25 @@ impl Database {
         Ok(())
     }
 
-    fn delete_fts(&self, note_id: &str) -> Result<(), String> {
+    pub(crate) fn delete_fts(&self, note_id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM notes_fts WHERE note_id = ?1", params![note_id])
             .map_err(|e| format!("failed to delete fts index: {e}"))?;
         Ok(())
+    }
+
+    fn folder_version(&self, id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT version FROM folders WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()
+            .map_err(|e| format!("failed to query folder version: {e}"))
+    }
+
+    fn note_version(&self, id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT version FROM notes WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()
+            .map_err(|e| format!("failed to query note version: {e}"))
     }
 
     // ---------------- Folders ----------------
@@ -389,8 +527,8 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO folders (id, name, color, sort_order, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                "INSERT INTO folders (id, name, color, sort_order, version, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL)",
                 params![
                     folder.id,
                     folder.name,
@@ -401,6 +539,8 @@ impl Database {
             )
             .map_err(|e| format!("failed to insert folder: {e}"))?;
 
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("folder", &folder.id, "upsert", 0)?;
         Ok(folder)
     }
 
@@ -422,17 +562,21 @@ impl Database {
             return Err("已存在同名文件夹".to_string());
         }
 
+        let base_ver = self.folder_version(id)?.unwrap_or(1);
         let ts = now_ms();
         let affected = self
             .conn
             .execute(
-                "UPDATE folders SET name = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                "UPDATE folders SET name = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
                 params![trimmed, ts, id],
             )
             .map_err(|e| format!("failed to rename folder: {e}"))?;
         if affected == 0 {
             return Err("未找到指定文件夹".to_string());
         }
+
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("folder", id, "upsert", base_ver)?;
 
         self.conn
             .query_row(
@@ -445,17 +589,21 @@ impl Database {
 
     pub fn update_folder_color(&self, id: &str, color: Option<&str>) -> Result<Folder, String> {
         let normalized_color = normalize_folder_color(color);
+        let base_ver = self.folder_version(id)?.unwrap_or(1);
         let ts = now_ms();
         let affected = self
             .conn
             .execute(
-                "UPDATE folders SET color = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                "UPDATE folders SET color = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
                 params![normalized_color, ts, id],
             )
             .map_err(|e| format!("failed to update folder color: {e}"))?;
         if affected == 0 {
             return Err("未找到指定文件夹".to_string());
         }
+
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("folder", id, "upsert", base_ver)?;
 
         self.conn
             .query_row(
@@ -468,6 +616,18 @@ impl Database {
 
     pub fn delete_folder(&self, id: &str) -> Result<(), String> {
         let ts = now_ms();
+        let detached_notes: Vec<(String, i64)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, version FROM notes WHERE folder_id = ?1")
+                .map_err(|e| format!("failed to query folder notes: {e}"))?;
+            let rows = stmt
+                .query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| format!("failed to map folder notes: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("failed to collect folder notes: {e}"))?
+        };
+
         // 文件夹内备忘录解除归属（保留在全部备忘录中，且不修改备忘录最近更新时间）
         self.conn
             .execute(
@@ -476,13 +636,23 @@ impl Database {
             )
             .map_err(|e| format!("failed to detach notes from folder: {e}"))?;
 
+        for (note_id, old_ver) in detached_notes {
+            self.enqueue_outbox("note", &note_id, "upsert", old_ver)?;
+        }
+
+        let base_ver = self.folder_version(id)?.unwrap_or(1);
         // 走软删除标记，保证后续多端同步一致
-        self.conn
+        let affected = self
+            .conn
             .execute(
-                "UPDATE folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                "UPDATE folders SET deleted_at = ?1, version = version + 1, updated_at = ?1 WHERE id = ?2",
                 params![ts, id],
             )
             .map_err(|e| format!("failed to soft-delete folder: {e}"))?;
+        if affected > 0 {
+            self.mark_user_mutated()?;
+            self.enqueue_outbox("folder", id, "upsert", base_ver)?;
+        }
         Ok(())
     }
 
@@ -596,10 +766,13 @@ impl Database {
             .map_err(|e| format!("failed to insert note: {e}"))?;
 
         self.upsert_fts(&note.id, &note.content)?;
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("note", &note.id, "upsert", 0)?;
         Ok(note)
     }
 
     pub fn update_note(&self, id: &str, content: &str) -> Result<Note, String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         let ts = now_ms();
         let affected = self
             .conn
@@ -616,11 +789,14 @@ impl Database {
         }
 
         self.upsert_fts(id, content)?;
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("note", id, "upsert", base_ver)?;
         self.get_note(id)?
             .ok_or_else(|| "更新后未能读取备忘录".to_string())
     }
 
     pub fn toggle_pin_note(&self, id: &str) -> Result<Note, String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         let affected = self
             .conn
             .execute(
@@ -636,11 +812,14 @@ impl Database {
             return Err("未找到指定备忘录".to_string());
         }
 
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("note", id, "upsert", base_ver)?;
         self.get_note(id)?
             .ok_or_else(|| "置顶切换后未能读取备忘录".to_string())
     }
 
     pub fn move_note_folder(&self, id: &str, folder_id: Option<&str>) -> Result<Note, String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         // 调整所属分类不修改备忘录的最近更新时间（与置顶切换保持一致）
         let affected = self
             .conn
@@ -656,14 +835,18 @@ impl Database {
             return Err("未找到指定备忘录".to_string());
         }
 
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("note", id, "upsert", base_ver)?;
         self.get_note(id)?
             .ok_or_else(|| "移动文件夹后未能读取备忘录".to_string())
     }
 
     /// 软删除（移入最近删除废纸篓，确保多端同步不会出现数据复活）
     pub fn soft_delete_note(&self, id: &str) -> Result<(), String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         let ts = now_ms();
-        self.conn
+        let affected = self
+            .conn
             .execute(
                 "UPDATE notes
                  SET deleted_at = ?1, is_pinned = 0, version = version + 1, updated_at = ?1
@@ -671,10 +854,15 @@ impl Database {
                 params![ts, id],
             )
             .map_err(|e| format!("failed to soft-delete note: {e}"))?;
+        if affected > 0 {
+            self.mark_user_mutated()?;
+            self.enqueue_outbox("note", id, "upsert", base_ver)?;
+        }
         Ok(())
     }
 
     pub fn restore_note(&self, id: &str) -> Result<Note, String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         let ts = now_ms();
         let affected = self
             .conn
@@ -690,30 +878,38 @@ impl Database {
             return Err("未找到废纸篓中的指定备忘录".to_string());
         }
 
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("note", id, "upsert", base_ver)?;
         self.get_note(id)?
             .ok_or_else(|| "恢复后未能读取备忘录".to_string())
     }
 
     pub fn purge_note(&self, id: &str) -> Result<(), String> {
+        let base_ver = self.note_version(id)?.unwrap_or(1);
         self.delete_fts(id)?;
-        self.conn
+        let affected = self
+            .conn
             .execute("DELETE FROM notes WHERE id = ?1", params![id])
             .map_err(|e| format!("failed to purge note: {e}"))?;
+        if affected > 0 {
+            self.mark_user_mutated()?;
+            self.enqueue_outbox("note", id, "purge", base_ver)?;
+        }
         Ok(())
     }
 
     pub fn empty_trash(&self) -> Result<usize, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL")
+            .prepare("SELECT id, version FROM notes WHERE deleted_at IS NOT NULL")
             .map_err(|e| format!("failed to query trash ids: {e}"))?;
-        let ids: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
+        let items: Vec<(String, i64)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|e| format!("failed to map trash ids: {e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to collect trash ids: {e}"))?;
 
-        for id in &ids {
+        for (id, _) in &items {
             self.delete_fts(id)?;
         }
 
@@ -721,6 +917,13 @@ impl Database {
             .conn
             .execute("DELETE FROM notes WHERE deleted_at IS NOT NULL", [])
             .map_err(|e| format!("failed to empty trash: {e}"))?;
+
+        if affected > 0 {
+            self.mark_user_mutated()?;
+            for (id, ver) in items {
+                self.enqueue_outbox("note", &id, "purge", ver)?;
+            }
+        }
         Ok(affected)
     }
 
@@ -729,6 +932,7 @@ impl Database {
         let ts = now_ms();
         let mut total = 0usize;
         for id in ids {
+            let base_ver = self.note_version(id)?.unwrap_or(1);
             let affected = self
                 .conn
                 .execute(
@@ -738,7 +942,13 @@ impl Database {
                     params![ts, id],
                 )
                 .map_err(|e| format!("failed to batch soft-delete note: {e}"))?;
+            if affected > 0 {
+                self.enqueue_outbox("note", id, "upsert", base_ver)?;
+            }
             total += affected;
+        }
+        if total > 0 {
+            self.mark_user_mutated()?;
         }
         Ok(total)
     }
@@ -748,6 +958,7 @@ impl Database {
         let ts = now_ms();
         let mut total = 0usize;
         for id in ids {
+            let base_ver = self.note_version(id)?.unwrap_or(1);
             let affected = self
                 .conn
                 .execute(
@@ -757,7 +968,13 @@ impl Database {
                     params![ts, id],
                 )
                 .map_err(|e| format!("failed to batch restore note: {e}"))?;
+            if affected > 0 {
+                self.enqueue_outbox("note", id, "upsert", base_ver)?;
+            }
             total += affected;
+        }
+        if total > 0 {
+            self.mark_user_mutated()?;
         }
         Ok(total)
     }
@@ -766,12 +983,19 @@ impl Database {
     pub fn batch_purge_notes(&self, ids: &[String]) -> Result<usize, String> {
         let mut total = 0usize;
         for id in ids {
+            let base_ver = self.note_version(id)?.unwrap_or(1);
             self.delete_fts(id)?;
             let affected = self
                 .conn
                 .execute("DELETE FROM notes WHERE id = ?1", params![id])
                 .map_err(|e| format!("failed to batch purge note: {e}"))?;
+            if affected > 0 {
+                self.enqueue_outbox("note", id, "purge", base_ver)?;
+            }
             total += affected;
+        }
+        if total > 0 {
+            self.mark_user_mutated()?;
         }
         Ok(total)
     }
@@ -805,6 +1029,8 @@ impl Database {
             )
             .map_err(|e| format!("failed to save attachment: {e}"))?;
 
+        self.mark_user_mutated()?;
+        self.enqueue_outbox("attachment", &att.id, "upsert", 0)?;
         Ok(att)
     }
 
@@ -831,9 +1057,16 @@ impl Database {
     }
 
     pub fn delete_attachment(&self, id: &str) -> Result<(), String> {
-        self.conn
+        let affected = self
+            .conn
             .execute("DELETE FROM attachments WHERE id = ?1", params![id])
             .map_err(|e| format!("failed to delete attachment: {e}"))?;
+        let _ = self
+            .conn
+            .execute("DELETE FROM remote_attachments WHERE id = ?1", params![id]);
+        if affected > 0 {
+            self.enqueue_outbox("attachment", id, "purge", 1)?;
+        }
         Ok(())
     }
 
@@ -886,16 +1119,18 @@ impl Database {
         let mut attachments_imported = 0usize;
 
         for folder in &bundle.folders {
+            let prev_ver = self.folder_version(&folder.id)?.unwrap_or(0);
             let normalized_color = normalize_folder_color(folder.color.as_deref());
             let affected = self
                 .conn
                 .execute(
-                    "INSERT INTO folders (id, name, color, sort_order, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    "INSERT INTO folders (id, name, color, sort_order, version, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
                      ON CONFLICT(id) DO UPDATE SET
                        name = excluded.name,
                        color = COALESCE(excluded.color, folders.color),
                        sort_order = excluded.sort_order,
+                       version = folders.version + 1,
                        updated_at = excluded.updated_at,
                        deleted_at = excluded.deleted_at
                      WHERE excluded.updated_at >= folders.updated_at",
@@ -911,10 +1146,12 @@ impl Database {
                 .map_err(|e| format!("failed to import folder: {e}"))?;
             if affected > 0 {
                 folders_imported += 1;
+                self.enqueue_outbox("folder", &folder.id, "upsert", prev_ver)?;
             }
         }
 
         for note in &bundle.notes {
+            let prev_ver = self.note_version(&note.id)?.unwrap_or(0);
             let affected = self
                 .conn
                 .execute(
@@ -942,6 +1179,7 @@ impl Database {
             if affected > 0 {
                 self.upsert_fts(&note.id, &note.content)?;
                 notes_imported += 1;
+                self.enqueue_outbox("note", &note.id, "upsert", prev_ver)?;
             }
         }
 
@@ -964,7 +1202,12 @@ impl Database {
                 .map_err(|e| format!("failed to import attachment: {e}"))?;
             if affected > 0 {
                 attachments_imported += 1;
+                self.enqueue_outbox("attachment", &att.id, "upsert", 0)?;
             }
+        }
+
+        if folders_imported > 0 || notes_imported > 0 || attachments_imported > 0 {
+            self.mark_user_mutated()?;
         }
 
         Ok(ImportSummary {
