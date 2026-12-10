@@ -33,10 +33,12 @@ jobs:
           - label: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            bundles: nsis
             bundle_glob: 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
           - label: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
+            bundles: app,dmg
             bundle_glob: 'src-tauri/target/aarch64-apple-darwin/release/bundle'
 
     steps:
@@ -69,8 +71,48 @@ jobs:
       - name: Type-check frontend
         run: pnpm check
 
+      - name: Configure macOS code signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SECRET_APPLE_CERTIFICATE:-}" ] && [ -n "${SECRET_APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Using Apple Developer ID signing identity from repository secrets"
+            CLEAN_CERT="$(printf '%s' "$SECRET_APPLE_CERTIFICATE" | tr -d '\r\n')"
+            {
+              echo "APPLE_CERTIFICATE=$CLEAN_CERT"
+              echo "APPLE_CERTIFICATE_PASSWORD=${SECRET_APPLE_CERTIFICATE_PASSWORD:-}"
+              echo "APPLE_SIGNING_IDENTITY=$SECRET_APPLE_SIGNING_IDENTITY"
+              if [ -n "${SECRET_APPLE_ID:-}" ] && [ -n "${SECRET_APPLE_PASSWORD:-}" ] && [ -n "${SECRET_APPLE_TEAM_ID:-}" ]; then
+                echo "APPLE_ID=$SECRET_APPLE_ID"
+                echo "APPLE_PASSWORD=$SECRET_APPLE_PASSWORD"
+                echo "APPLE_TEAM_ID=$SECRET_APPLE_TEAM_ID"
+              fi
+            } >> "$GITHUB_ENV"
+          else
+            # Apple Silicon 要求 .app 具备有效包签名，否则从浏览器下载后会被 Gatekeeper 报“已损坏”
+            # 未配置 Apple Developer ID 证书时，自动启用 Tauri 原生临时签名（ad-hoc: "-"）
+            echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
+          fi
+
       - name: Build Tauri desktop bundle
-        run: pnpm tauri build --target ${{ matrix.target }}
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Verify macOS app signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="${{ matrix.bundle_glob }}/macos/oneMemo.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=2 "$APP_PATH" 2>&1 || true
 
       - name: Collect desktop artifacts
         shell: bash
@@ -78,7 +120,6 @@ jobs:
           mkdir -p release-assets
           if [ "${{ runner.os }}" = "Windows" ]; then
             find "${{ matrix.bundle_glob }}/nsis" -maxdepth 1 -name '*.exe' -exec cp {} release-assets/ \; 2>/dev/null || true
-            find "${{ matrix.bundle_glob }}/msi" -maxdepth 1 -name '*.msi' -exec cp {} release-assets/ \; 2>/dev/null || true
           elif [ "${{ runner.os }}" = "macOS" ]; then
             find "${{ matrix.bundle_glob }}/dmg" -maxdepth 1 -name '*.dmg' -exec cp {} release-assets/ \; 2>/dev/null || true
           fi
@@ -182,7 +223,7 @@ jobs:
             KS_PASS="${ANDROID_KEYSTORE_PASSWORD}"
             KS_ALIAS="${ANDROID_KEY_ALIAS:-onememo}"
             KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64-signed.apk"
+            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64.apk"
           else
             echo "::warning::未配置 ANDROID_KEYSTORE_BASE64 Secret，将使用临时密钥签名（无法与本地旧包直接覆盖升级）。建议按文档配置 Android 签名 Secrets。"
             KS_PASS="onememo-adhoc-123"
@@ -192,7 +233,7 @@ jobs:
               -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass "$KS_PASS" -keypass "$KEY_PASS" \
               -dname "CN=oneMemo, OU=Mobile, O=oneMemo, L=CN, ST=CN, C=CN"
-            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64-adhoc-signed.apk"
+            SIGNED_APK="release-assets/oneMemo-v${APP_VERSION}-arm64-adhoc.apk"
           fi
 
           "$BT/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
