@@ -147,6 +147,11 @@ impl Database {
         Ok(())
     }
 
+    pub fn touch_last_synced_at(&self, synced_at: i64) -> Result<(), String> {
+        self.set_sync_meta("last_synced_at", &synced_at.to_string())?;
+        Ok(())
+    }
+
     pub fn count_outbox(&self) -> Result<usize, String> {
         let count: i64 = self
             .conn
@@ -576,8 +581,11 @@ impl Database {
 
         // 2. 应用备忘录
         for note in &resp.notes {
-            let has_local_pending = self.has_outbox("note", &note.id)?;
-            if has_local_pending {
+            if let Some(local_base_ver) = self.outbox_base_version("note", &note.id)? {
+                // 若拉取到的版本不高于本地改动所基于的基线版本（如本机早先推送的回显），跳过以避免误判冲突
+                if note.purged_at.is_none() && note.version <= local_base_ver {
+                    continue;
+                }
                 let created_copy = self.resolve_note_conflict(note)?;
                 if created_copy {
                     stats.conflicts_created += 1;
@@ -747,6 +755,17 @@ impl Database {
     }
 
     // ---------------- Internal Helpers ----------------
+
+    fn outbox_base_version(&self, entity_type: &str, entity_id: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT base_version FROM sync_outbox WHERE entity_type = ?1 AND entity_id = ?2",
+                params![entity_type, entity_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to query sync_outbox base_version: {e}"))
+    }
 
     fn has_outbox(&self, entity_type: &str, entity_id: &str) -> Result<bool, String> {
         self.conn
@@ -1162,5 +1181,96 @@ mod tests {
         let purge_stats = db.apply_pull_response(&purge_pull).expect("apply purge");
         assert_eq!(purge_stats.notes_changed, 1);
         assert!(db.get_note("remote-n1").expect("gone").is_none());
+    }
+
+    #[test]
+    fn test_pull_offline_conflict_preserves_cloud_and_local_copy_and_skips_echo() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        let note = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 备忘录A\n原始内容".to_string()),
+                is_pinned: Some(false),
+            })
+            .expect("create note");
+
+        // 模拟初始已同步（version = 1，队列已清空）
+        db.remove_outbox("note", &note.id).expect("clear outbox");
+
+        // 桌面端离线编辑 A（outbox base_version = 1）
+        db.update_note(&note.id, "# 备忘录A\n桌面离线修改")
+            .expect("offline edit");
+
+        // 1) 若拉取到本机旧版本回显（version = 1 <= base_version 1），不得误覆盖本地改动或生成冲突副本
+        let echo_resp = SyncPullResponse {
+            server_seq: 10,
+            has_more: false,
+            folders: vec![],
+            notes: vec![SyncNote {
+                id: note.id.clone(),
+                folder_id: None,
+                content: "# 备忘录A\n原始内容".to_string(),
+                is_pinned: false,
+                pinned_at: None,
+                version: 1,
+                updated_at: now_ms() - 5_000,
+                deleted_at: None,
+                purged_at: None,
+                server_seq: 10,
+                encryption_version: 0,
+            }],
+            attachments: vec![],
+        };
+        let echo_stats = db.apply_pull_response(&echo_resp).expect("apply echo");
+        assert_eq!(echo_stats.conflicts_created, 0);
+        assert_eq!(
+            db.get_note(&note.id).unwrap().unwrap().content,
+            "# 备忘录A\n桌面离线修改"
+        );
+
+        // 2) 手机端在线修改 A 并同步至云端（version = 2 > base_version 1），桌面端上线 Pull 合并冲突
+        let cloud_resp = SyncPullResponse {
+            server_seq: 11,
+            has_more: false,
+            folders: vec![],
+            notes: vec![SyncNote {
+                id: note.id.clone(),
+                folder_id: None,
+                content: "# 备忘录A\n手机云端修改".to_string(),
+                is_pinned: false,
+                pinned_at: None,
+                version: 2,
+                updated_at: now_ms(),
+                deleted_at: None,
+                purged_at: None,
+                server_seq: 11,
+                encryption_version: 0,
+            }],
+            attachments: vec![],
+        };
+        let stats = db.apply_pull_response(&cloud_resp).expect("apply cloud");
+        assert_eq!(stats.conflicts_created, 1);
+        assert!(stats.needs_followup_push);
+
+        // 原备忘录 A 必须完整保留云端（手机端）修改且标题不变
+        let aligned = db.get_note(&note.id).unwrap().unwrap();
+        assert_eq!(aligned.content, "# 备忘录A\n手机云端修改");
+        assert_eq!(aligned.version, 2);
+
+        // 桌面离线改动作为新 UUID 的「冲突副本」保留并进入 outbox 等待推送
+        let all = db
+            .list_notes(&NoteQuery {
+                folder_id: None,
+                trashed: Some(false),
+                pinned_only: Some(false),
+                search: None,
+            })
+            .expect("list notes");
+        let copy = all
+            .iter()
+            .find(|n| n.id != note.id && n.content.contains("（冲突副本）"))
+            .expect("conflict copy");
+        assert_eq!(copy.content, "# 备忘录A（冲突副本）\n桌面离线修改");
+        assert_eq!(db.count_outbox().expect("outbox count"), 1);
     }
 }

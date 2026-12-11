@@ -673,15 +673,25 @@
           inert={isSearchOpen}
         >
           <div class="flex items-center gap-1 min-w-0">
-            <!-- Desktop-Only Sidebar Toggle (Removed on Mobile < 560px) -->
+            <!-- Desktop-Only Sidebar Toggle (Left half filled with green/yellow for cloud sync status) -->
             <button
               type="button"
               class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg transition-colors shrink-0"
               style="color: var(--m-muted);"
-              aria-label="展开或收起文件夹栏"
+              aria-label={syncStatus.configured
+                ? `展开或收起文件夹栏（云端${mobileIsSynced ? '已同步' : '待同步'}）`
+                : '展开或收起文件夹栏'}
               onclick={onToggleSidebar}
             >
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                {#if syncStatus.configured}
+                  <path
+                    d="M5 3H9V21H5A2 2 0 0 1 3 19V5A2 2 0 0 1 5 3Z"
+                    stroke="none"
+                    fill={mobileIsSynced ? 'var(--m-success)' : 'var(--m-warn)'}
+                    class:animate-pulse={syncStatus.state === 'syncing'}
+                  />
+                {/if}
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <line x1="9" y1="3" x2="9" y2="21" />
               </svg>
@@ -714,6 +724,14 @@
               <span class="text-[13px] font-medium tabular-nums shrink-0 mt-0.5" style="color: var(--m-muted);">
                 {notes.length}
               </span>
+              {#if syncStatus.configured}
+                <span
+                  aria-label={mobileIsSynced ? '云端已同步' : '云端待同步'}
+                  class="sync-status-dot ml-0.5 mt-0.5 shrink-0"
+                  class:sync-status-dot-pulse={syncStatus.state === 'syncing'}
+                  style="--sync-dot-color: {mobileIsSynced ? 'var(--m-success)' : 'var(--m-warn)'};"
+                ></span>
+              {/if}
               <svg
                 aria-hidden="true"
                 width="17"

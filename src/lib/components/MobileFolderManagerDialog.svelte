@@ -185,9 +185,7 @@
   bind:this={dialogEl}
   closedby="any"
   aria-labelledby="mobile-folder-mgr-title"
-  class="{adding || editingId
-    ? 'mx-auto mt-[max(5dvh,16px)] mb-auto'
-    : 'm-auto'} w-[min(400px,calc(100vw-24px))] rounded-2xl shadow-2xl"
+  class="mx-auto mt-[18dvh] mb-auto w-[min(400px,calc(100vw-24px))] rounded-2xl shadow-2xl"
   onclose={resetSubStates}
   onpointerdown={(e) => {
     if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -211,7 +209,7 @@
       background: var(--m-card);
       border-color: var(--m-border);
       color: var(--m-fg);
-      max-height: min(78dvh, calc(100dvh - var(--kb-offset, 0px) - 36px));
+      max-height: min(72dvh, calc(100dvh - var(--kb-offset, 0px) - 20dvh));
     "
   >
     <!-- Header -->

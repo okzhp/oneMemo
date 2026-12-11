@@ -32,6 +32,8 @@
   --accent-soft-dark: rgba(245, 158, 11, 0.16);
   --success-light: #16a34a;
   --success-dark: #22c55e;
+  --warn-light: #eab308;
+  --warn-dark: #facc15;
   --danger-light: #dc2626;
   --danger-dark: #ef4444;
   --code-bg-light: rgba(217, 119, 6, 0.09);
@@ -80,6 +82,7 @@
   --m-accent: var(--accent-light);
   --m-accent-soft: var(--accent-soft-light);
   --m-success: var(--success-light);
+  --m-warn: var(--warn-light);
   --m-danger: var(--danger-light);
   --m-code-bg: var(--code-bg-light);
   --m-code-fg: var(--code-fg-light);
@@ -112,6 +115,7 @@
     --m-accent: var(--accent-dark);
     --m-accent-soft: var(--accent-soft-dark);
     --m-success: var(--success-dark);
+    --m-warn: var(--warn-dark);
     --m-danger: var(--danger-dark);
     --m-code-bg: var(--code-bg-dark);
     --m-code-fg: var(--code-fg-dark);
@@ -147,6 +151,7 @@
     --m-accent: var(--accent-dark);
     --m-accent-soft: var(--accent-soft-dark);
     --m-success: var(--success-dark);
+    --m-warn: var(--warn-dark);
     --m-danger: var(--danger-dark);
     --m-code-bg: var(--code-bg-dark);
     --m-code-fg: var(--code-fg-dark);
@@ -181,6 +186,7 @@
     --m-accent: var(--accent-light);
     --m-accent-soft: var(--accent-soft-light);
     --m-success: var(--success-light);
+    --m-warn: var(--warn-light);
     --m-danger: var(--danger-light);
     --m-code-bg: var(--code-bg-light);
     --m-code-fg: var(--code-fg-light);
@@ -214,6 +220,7 @@
     --m-accent: light-dark(var(--accent-light), var(--accent-dark));
     --m-accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
     --m-success: light-dark(var(--success-light), var(--success-dark));
+    --m-warn: light-dark(var(--warn-light), var(--warn-dark));
     --m-danger: light-dark(var(--danger-light), var(--danger-dark));
     --m-code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
     --m-code-fg: light-dark(var(--code-fg-light), var(--code-fg-dark));
@@ -1132,6 +1139,42 @@ mark.search-hl {
 
 .mobile-header-icon-btn {
   color: var(--m-muted);
+}
+
+/* Mobile header cloud sync status dot (Scheme A: after category count) */
+.sync-status-dot {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--sync-dot-color, var(--m-success));
+}
+
+.sync-status-dot-pulse::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--sync-dot-color, var(--m-warn));
+  animation: sync-dot-halo 1.4s ease-out infinite;
+}
+
+@keyframes sync-dot-halo {
+  from {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  to {
+    transform: scale(2.6);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sync-status-dot-pulse::after {
+    animation: none;
+  }
 }
 
 @media (max-width: 559px) {

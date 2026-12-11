@@ -149,6 +149,8 @@
 
   // 记录备忘录被删空前的最后一次非空内容，用于自动删除后的「撤销」恢复原内容
   const lastNonEmptyContent = new Map<string, string>();
+  // 记录本次会话新建落盘的备忘录 ID：若内容清空则直接永久删除，不进入废纸篓
+  const sessionCreatedNoteIds = new Set<string>();
   const autoDeletingEmptyIds = new Set<string>();
   let skipNextWindowClickEmptyCheck = false;
 
@@ -507,10 +509,24 @@
     }
 
     const savedNonEmpty = lastNonEmptyContent.get(noteId);
+    const isNewlyCreated = sessionCreatedNoteIds.has(noteId);
 
     try {
       const inflight = inflightSaves.get(noteId);
       if (inflight) await inflight;
+      if (isNewlyCreated) {
+        await memoApi.purgeNote(noteId);
+        sessionCreatedNoteIds.delete(noteId);
+        lastNonEmptyContent.delete(noteId);
+        if (activeNoteId === noteId) {
+          mobileStage = 'list';
+        }
+        if (!opts.skipRefresh) {
+          await refreshAll(activeNoteId !== noteId);
+        }
+        return true;
+      }
+
       await memoApi.softDeleteNote(noteId);
       if (activeNoteId === noteId) {
         mobileStage = 'list';
@@ -592,6 +608,7 @@
             : created;
 
         noteEditorRef?.adoptNoteId(snapshot.id, created.id);
+        sessionCreatedNoteIds.add(created.id);
         draftNote = null;
 
         allNotes = [mergedNote, ...allNotes.filter((n) => n.id !== created.id)];

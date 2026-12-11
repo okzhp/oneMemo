@@ -3192,7 +3192,7 @@
 
   <!-- Top Editor Toolbar (Apple Notes Restrained Aesthetic; hidden on desktop when no note selected) -->
   <header
-    class="{note ? 'flex' : 'flex min-[560px]:hidden'} min-h-[52px] min-[560px]:min-h-12 px-3 sm:px-4 items-center justify-between gap-2 border-b shrink-0 relative"
+    class="{note ? 'flex' : 'flex min-[560px]:hidden'} min-h-[56px] min-[560px]:min-h-12 px-3.5 min-[560px]:px-4 items-center justify-between gap-2 border-b shrink-0 relative"
     style="border-color: var(--m-border);"
   >
     <div class="flex items-center gap-1.5 min-[560px]:gap-2 min-w-0">
@@ -3304,27 +3304,27 @@
 
         <span class="hidden min-[560px]:inline-block w-px h-4 mx-1" style="background: var(--m-border);"></span>
 
-        <!-- Mobile In-Note Find Button (to the left of vertical three-dot menu) -->
+        <!-- Mobile In-Note Find Button (aligned identically with main NoteList header) -->
         <button
           type="button"
-          class="min-[560px]:hidden touch-btn inline-flex items-center justify-center rounded-lg transition-colors"
-          style="background: {findOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {findOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          class="min-[560px]:hidden mobile-header-icon-btn touch-btn inline-flex items-center justify-center rounded-xl transition-colors"
+          style={findOpen ? 'background: var(--m-accent-soft); color: var(--m-accent);' : undefined}
           aria-label="文内查找"
           onclick={openFind}
         >
-          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="7.5" />
-            <line x1="20.5" y1="20.5" x2="16.3" y2="16.3" />
+          <svg aria-hidden="true" class="w-[22px] h-[22px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
           </svg>
         </button>
 
-        <!-- More Actions Button (⋮): Copy Full Text / Pin / Export / Delete -->
+        <!-- More Actions Button (⋮): aligned identically with main NoteList header on mobile -->
         <button
           bind:this={moreBtnEl}
           type="button"
           data-keep-draft="true"
-          class="more-menu-anchor touch-btn flex items-center justify-center rounded-lg transition-colors"
-          style="background: {moreMenuOpen ? 'var(--m-hover)' : 'transparent'}; color: {moreMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
+          class="more-menu-anchor mobile-header-icon-btn touch-btn flex items-center justify-center rounded-xl min-[560px]:rounded-lg transition-colors -mr-1.5 min-[560px]:mr-0"
+          style="background: {moreMenuOpen ? 'var(--m-hover)' : 'transparent'};"
           aria-label="更多操作"
           aria-expanded={moreMenuOpen}
           onclick={toggleMoreMenu}
@@ -3335,9 +3335,9 @@
             viewBox="0 0 24 24"
             fill="currentColor"
           >
-            <circle cx="12" cy="5" r="2" />
-            <circle cx="12" cy="12" r="2" />
-            <circle cx="12" cy="19" r="2" />
+            <circle cx="12" cy="5.5" r="1.75" />
+            <circle cx="12" cy="12" r="1.75" />
+            <circle cx="12" cy="18.5" r="1.75" />
           </svg>
         </button>
 

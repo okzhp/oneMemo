@@ -666,14 +666,27 @@ impl SyncEngine {
                     .map_err(|_| "数据库锁异常，请重试".to_string())?;
                 db.enqueue_all_local_for_initial_sync()?;
             }
+        } else {
+            // 常规同步先增量拉取服务端最新变更（文件夹、他端编辑、附件元信息），再推送本地 Outbox；
+            // 确保离线期间云端新文件夹与云端修改先完整落地、冲突副本准确生成，绝不跳过任何远端 server_seq
+            let pre_pull = self.pull_all_pages(false).await?;
+            merge_stats(&mut total, pre_pull);
         }
 
         // 1. 上传待同步图片附件二进制
         self.upload_pending_attachments().await?;
 
         // 2. 推送本地 Outbox（最多循环 6 轮，兼顾冲突副本二次推送与分批清空）
+        let mut pushed_any = false;
         for _ in 0..6 {
             let push_stats = self.push_one_batch().await?;
+            if push_stats.folders_changed > 0
+                || push_stats.notes_changed > 0
+                || push_stats.conflicts_created > 0
+                || push_stats.needs_followup_push
+            {
+                pushed_any = true;
+            }
             merge_stats(&mut total, push_stats);
 
             let remaining = {
@@ -692,14 +705,14 @@ impl SyncEngine {
             }
         }
 
-        // 3. 增量拉取服务端新变更（含他端编辑与附件元信息）
-        let pull_stats = self.pull_all_pages(false).await?;
-        merge_stats(&mut total, pull_stats);
-
-        // 若 Pull 期间因本地并发编辑生成了冲突副本，立即补推一次
-        if pull_stats.needs_followup_push {
-            let followup = self.push_one_batch().await?;
-            merge_stats(&mut total, followup);
+        // 3. 推送后补拉一轮增量游标（仅由 pull 推进 last_server_seq，防止跳过推送期间他端并发改动）
+        if pushed_any || initial_login {
+            let post_pull = self.pull_all_pages(false).await?;
+            merge_stats(&mut total, post_pull);
+            if post_pull.needs_followup_push {
+                let followup = self.push_one_batch().await?;
+                merge_stats(&mut total, followup);
+            }
         }
 
         // 4. 主动预取尚未缓存到本地的远端图片附件，保证同步完成即可立即离线渲染
@@ -832,7 +845,8 @@ impl SyncEngine {
             .lock()
             .map_err(|_| "数据库锁异常，请重试".to_string())?;
         let stats = db.apply_push_response(&push_resp, &snap)?;
-        db.set_last_synced(push_resp.server_seq, now_ms())?;
+        // 推送仅更新最近同步时间，绝不提前推进 last_server_seq，避免跳过尚未 Pull 的远端变更
+        db.touch_last_synced_at(now_ms())?;
         Ok(stats)
     }
 
