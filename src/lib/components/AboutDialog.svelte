@@ -11,7 +11,7 @@
   let dialogEl = $state<HTMLDialogElement | null>(null);
   let pressedOutside = false;
 
-  const APP_VERSION = '0.1.4';
+  const APP_VERSION = '0.1.5';
 
   export function open(): void {
     if (dialogEl && !dialogEl.open) {

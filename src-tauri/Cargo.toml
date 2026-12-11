@@ -1,6 +1,6 @@
 [package]
 name = "onememo"
-version = "0.1.4"
+version = "0.1.5"
 description = "oneMemo — 极度轻量、现代美观的跨平台备忘录"
 authors = ["oneMemo Contributors"]
 edition = "2021"
