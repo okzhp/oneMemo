@@ -94,6 +94,7 @@ impl Database {
                     folder_id TEXT,
                     content TEXT NOT NULL DEFAULT '',
                     is_pinned INTEGER NOT NULL DEFAULT 0,
+                    pinned_at INTEGER,
                     version INTEGER NOT NULL DEFAULT 1,
                     updated_at INTEGER NOT NULL,
                     deleted_at INTEGER,
@@ -161,6 +162,7 @@ impl Database {
         self.ensure_column("folders", "color", "TEXT")?;
         self.ensure_column("folders", "version", "INTEGER NOT NULL DEFAULT 1")?;
         self.ensure_column("folders", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("notes", "pinned_at", "INTEGER")?;
         self.ensure_column("notes", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("attachments", "encryption_version", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_device_id()?;
@@ -440,11 +442,19 @@ impl Database {
         {
             let id = Uuid::new_v4().to_string();
             let updated_at = ts - (offset as i64) * 180_000;
+            let pinned_at = if *pinned { Some(updated_at) } else { None };
             self.conn
                 .execute(
-                    "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL)",
-                    params![id, folder_id, content, i64::from(*pinned), updated_at],
+                    "INSERT INTO notes (id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, NULL)",
+                    params![
+                        id,
+                        folder_id,
+                        content,
+                        i64::from(*pinned),
+                        pinned_at,
+                        updated_at
+                    ],
                 )
                 .map_err(|e| format!("failed to seed note: {e}"))?;
             self.upsert_fts(&id, content)?;
@@ -723,7 +733,7 @@ impl Database {
             .filter(|s| !s.is_empty());
 
         let mut sql = String::from(
-            "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at
+            "SELECT id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at
              FROM notes
              WHERE ",
         );
@@ -766,7 +776,7 @@ impl Database {
         if trashed {
             sql.push_str(" ORDER BY deleted_at DESC");
         } else {
-            sql.push_str(" ORDER BY is_pinned DESC, updated_at DESC");
+            sql.push_str(" ORDER BY is_pinned DESC, COALESCE(pinned_at, updated_at) DESC, updated_at DESC");
         }
 
         let mut stmt = self
@@ -785,7 +795,7 @@ impl Database {
     pub fn get_note(&self, id: &str) -> Result<Option<Note>, String> {
         self.conn
             .query_row(
-                "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at
+                "SELECT id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at
                  FROM notes WHERE id = ?1",
                 params![id],
                 map_note_row,
@@ -794,26 +804,51 @@ impl Database {
             .map_err(|e| format!("failed to get note: {e}"))
     }
 
+    fn next_pinned_at(&self) -> Result<i64, String> {
+        let max_existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(pinned_at) FROM notes WHERE is_pinned = 1 AND deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to query max pinned_at: {e}"))?;
+        let now = now_ms();
+        Ok(match max_existing {
+            Some(prev) if prev >= now => prev + 1,
+            _ => now,
+        })
+    }
+
     pub fn create_note(&self, input: &CreateNoteInput) -> Result<Note, String> {
+        let is_pinned = input.is_pinned.unwrap_or(false);
+        let updated_at = now_ms();
+        let pinned_at = if is_pinned {
+            Some(self.next_pinned_at()?)
+        } else {
+            None
+        };
         let note = Note {
             id: Uuid::new_v4().to_string(),
             folder_id: input.folder_id.clone(),
             content: input.content.clone().unwrap_or_else(|| "# \n".to_string()),
-            is_pinned: input.is_pinned.unwrap_or(false),
+            is_pinned,
+            pinned_at,
             version: 1,
-            updated_at: now_ms(),
+            updated_at,
             deleted_at: None,
         };
 
         self.conn
             .execute(
-                "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                "INSERT INTO notes (id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
                 params![
                     note.id,
                     note.folder_id,
                     note.content,
                     i64::from(note.is_pinned),
+                    note.pinned_at,
                     note.version,
                     note.updated_at
                 ],
@@ -852,14 +887,17 @@ impl Database {
 
     pub fn toggle_pin_note(&self, id: &str) -> Result<Note, String> {
         let base_ver = self.note_version(id)?.unwrap_or(1);
+        let pin_ts = self.next_pinned_at()?;
+        // 置顶时记录单调递增的 pinned_at（最后置顶排最上），取消置顶清空 pinned_at；均不修改 updated_at
         let affected = self
             .conn
             .execute(
                 "UPDATE notes
                  SET is_pinned = CASE WHEN is_pinned = 1 THEN 0 ELSE 1 END,
+                     pinned_at = CASE WHEN is_pinned = 1 THEN NULL ELSE ?1 END,
                      version = version + 1
-                 WHERE id = ?1 AND deleted_at IS NULL",
-                params![id],
+                 WHERE id = ?2 AND deleted_at IS NULL",
+                params![pin_ts, id],
             )
             .map_err(|e| format!("failed to toggle pin: {e}"))?;
 
@@ -904,7 +942,7 @@ impl Database {
             .conn
             .execute(
                 "UPDATE notes
-                 SET deleted_at = ?1, is_pinned = 0, version = version + 1, updated_at = ?1
+                 SET deleted_at = ?1, is_pinned = 0, pinned_at = NULL, version = version + 1, updated_at = ?1
                  WHERE id = ?2 AND deleted_at IS NULL",
                 params![ts, id],
             )
@@ -992,7 +1030,7 @@ impl Database {
                 .conn
                 .execute(
                     "UPDATE notes
-                     SET deleted_at = ?1, is_pinned = 0, version = version + 1, updated_at = ?1
+                     SET deleted_at = ?1, is_pinned = 0, pinned_at = NULL, version = version + 1, updated_at = ?1
                      WHERE id = ?2 AND deleted_at IS NULL",
                     params![ts, id],
                 )
@@ -1207,15 +1245,21 @@ impl Database {
 
         for note in &bundle.notes {
             let prev_ver = self.note_version(&note.id)?.unwrap_or(0);
+            let pinned_at = if note.is_pinned {
+                note.pinned_at.or(Some(note.updated_at))
+            } else {
+                None
+            };
             let affected = self
                 .conn
                 .execute(
-                    "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO notes (id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                      ON CONFLICT(id) DO UPDATE SET
                        folder_id = excluded.folder_id,
                        content = excluded.content,
                        is_pinned = excluded.is_pinned,
+                       pinned_at = excluded.pinned_at,
                        version = excluded.version,
                        updated_at = excluded.updated_at,
                        deleted_at = excluded.deleted_at
@@ -1225,6 +1269,7 @@ impl Database {
                         note.folder_id,
                         note.content,
                         i64::from(note.is_pinned),
+                        pinned_at,
                         note.version,
                         note.updated_at,
                         note.deleted_at
@@ -1302,9 +1347,10 @@ fn map_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         folder_id: row.get(1)?,
         content: row.get(2)?,
         is_pinned: row.get::<_, i64>(3)? != 0,
-        version: row.get(4)?,
-        updated_at: row.get(5)?,
-        deleted_at: row.get(6)?,
+        pinned_at: row.get(4)?,
+        version: row.get(5)?,
+        updated_at: row.get(6)?,
+        deleted_at: row.get(7)?,
     })
 }
 
@@ -1574,5 +1620,55 @@ mod tests {
         };
         db.save_window_state(&win).expect("save window state");
         assert_eq!(db.get_window_state().expect("load window state"), Some(win));
+    }
+
+    #[test]
+    fn test_pinned_notes_sorted_by_most_recently_pinned() {
+        let db = Database::open_in_memory().expect("open db");
+        let n1 = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 较早置顶".to_string()),
+                is_pinned: Some(false),
+            })
+            .expect("create n1");
+        let n2 = db
+            .create_note(&CreateNoteInput {
+                folder_id: None,
+                content: Some("# 最后置顶".to_string()),
+                is_pinned: Some(false),
+            })
+            .expect("create n2");
+
+        let p1 = db.toggle_pin_note(&n1.id).expect("pin n1");
+        let p2 = db.toggle_pin_note(&n2.id).expect("pin n2");
+        assert_eq!(p1.updated_at, n1.updated_at);
+        assert_eq!(p2.updated_at, n2.updated_at);
+        assert!(p2.pinned_at.unwrap() > p1.pinned_at.unwrap());
+
+        let pinned_list = db
+            .list_notes(&NoteQuery {
+                pinned_only: Some(true),
+                ..Default::default()
+            })
+            .expect("list pinned");
+        assert_eq!(pinned_list[0].id, n2.id);
+        assert_eq!(pinned_list[1].id, n1.id);
+
+        // 取消置顶再重新置顶 n1 -> n1 跃升至最顶部
+        let unpinned = db.toggle_pin_note(&n1.id).expect("unpin n1");
+        assert!(!unpinned.is_pinned);
+        assert!(unpinned.pinned_at.is_none());
+        let repinned = db.toggle_pin_note(&n1.id).expect("repin n1");
+        assert!(repinned.pinned_at.unwrap() > p2.pinned_at.unwrap());
+
+        let pinned_after = db
+            .list_notes(&NoteQuery {
+                pinned_only: Some(true),
+                ..Default::default()
+            })
+            .expect("list pinned after");
+        assert_eq!(pinned_after[0].id, n1.id);
+        assert_eq!(pinned_after[1].id, n2.id);
     }
 }

@@ -222,6 +222,7 @@ pub fn run() {
             commands::export_backup_json,
             commands::import_backup_json,
             commands::save_export_file,
+            commands::copy_image_to_clipboard,
             commands::get_sync_status,
             commands::sync_check_server,
             commands::sync_register,

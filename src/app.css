@@ -371,7 +371,35 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
-/* Rich editor inline typography (Apple Notes aesthetic) */
+/* Unified contenteditable="true" document & Rich editor inline typography */
+.editor-doc-root {
+  outline: none;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+  cursor: text;
+}
+
+.doc-block-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.doc-isolated-block {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.doc-isolated-block .rich-editable,
+.doc-isolated-block textarea,
+.doc-isolated-block input {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
 .rich-editable {
   outline: none;
   word-break: break-word;
@@ -1007,28 +1035,13 @@ mark.search-hl {
   background-color: color-mix(in srgb, var(--m-selection) 65%, var(--m-editor)) !important;
 }
 
-/* Bottom-centered circular Create Note FAB */
+/* Bottom-right circular Create Note FAB (Mobile) */
 .create-note-fab {
   background: var(--m-accent);
   color: #ffffff;
   box-shadow:
     0 6px 18px color-mix(in srgb, var(--m-accent) 34%, rgba(0, 0, 0, 0.22)),
     0 2px 6px rgba(0, 0, 0, 0.14);
-  transition:
-    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    box-shadow 160ms ease,
-    opacity 160ms ease;
-}
-
-.create-note-fab:hover {
-  transform: translateY(-1px) scale(1.04);
-  box-shadow:
-    0 8px 22px color-mix(in srgb, var(--m-accent) 40%, rgba(0, 0, 0, 0.26)),
-    0 3px 8px rgba(0, 0, 0, 0.16);
-}
-
-.create-note-fab:active {
-  transform: scale(0.94);
 }
 
 .create-note-fab:focus-visible {
@@ -1036,9 +1049,60 @@ mark.search-hl {
   outline-offset: 3px;
 }
 
+/* Desktop editor bottom-right circular scroll-to-top / scroll-to-bottom controls */
+.editor-scroll-fab {
+  background: color-mix(in srgb, var(--m-card) 88%, transparent);
+  border-color: var(--m-border);
+  color: var(--m-muted);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.05);
+  transition:
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    color 140ms ease,
+    border-color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 160ms ease;
+  animation: editor-scroll-fab-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.editor-scroll-fab:hover {
+  color: var(--m-fg);
+  border-color: color-mix(in srgb, var(--m-fg) 22%, transparent);
+  background: var(--m-card);
+  transform: translateY(-1px) scale(1.04);
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.12),
+    0 2px 5px rgba(0, 0, 0, 0.06);
+}
+
+.editor-scroll-fab:active {
+  transform: scale(0.94);
+}
+
+.editor-scroll-fab:focus-visible {
+  outline: 2px solid var(--m-accent);
+  outline-offset: 2px;
+}
+
+@keyframes editor-scroll-fab-in {
+  from {
+    opacity: 0;
+    transform: scale(0.86) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .create-note-fab {
+  .create-note-fab,
+  .editor-scroll-fab {
     transition: none;
+    animation: none;
   }
 }
 
@@ -1197,14 +1261,6 @@ mark.search-hl {
       transform: scale(0.985);
       background: var(--m-hover);
     }
-
-    .create-note-fab:hover {
-      transform: none;
-    }
-
-    .create-note-fab:active {
-      transform: scale(0.92);
-    }
   }
 
   /* Fixed mobile drawer respects edge-to-edge status bar & home indicator insets */
@@ -1290,71 +1346,8 @@ mark.search-hl {
       }
     }
 
-    @keyframes mobile-create-radial-reveal {
-      0% {
-        opacity: 0.72;
-        clip-path: circle(var(--reveal-start-r, 28px) at var(--reveal-x, 50%) var(--reveal-y, 90%));
-      }
-      22% {
-        opacity: 1;
-      }
-      100% {
-        opacity: 1;
-        clip-path: circle(var(--reveal-end-r, 1200px) at var(--reveal-x, 50%) var(--reveal-y, 90%));
-      }
-    }
-
-    @keyframes mobile-create-radial-glow {
-      0% {
-        opacity: 0.75;
-      }
-      100% {
-        opacity: 0;
-      }
-    }
-
-    @keyframes mobile-create-content-in {
-      0% {
-        opacity: 0;
-        transform: translate3d(0, 14px, 0) scale(0.975);
-      }
-      100% {
-        opacity: 1;
-        transform: translate3d(0, 0, 0) scale(1);
-      }
-    }
-
     .mobile-stage-editor {
       animation: mobile-enter-editor 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
-    }
-
-    .mobile-create-radial-overlay {
-      position: absolute;
-      inset: 0;
-      z-index: 30;
-      background: var(--m-editor);
-      padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
-      contain: layout style paint;
-      will-change: clip-path, opacity;
-      animation: mobile-create-radial-reveal 380ms cubic-bezier(0.2, 0.85, 0.25, 1) forwards;
-    }
-
-    .mobile-create-radial-overlay > * {
-      will-change: transform, opacity;
-      animation: mobile-create-content-in 300ms cubic-bezier(0.22, 1, 0.36, 1) 50ms both;
-    }
-
-    .mobile-create-radial-overlay::after {
-      content: '';
-      position: absolute;
-      inset: 0;
-      background: radial-gradient(
-        circle at var(--reveal-x, 50%) var(--reveal-y, 90%),
-        color-mix(in srgb, var(--m-accent) 22%, transparent) 0%,
-        transparent 56%
-      );
-      pointer-events: none;
-      animation: mobile-create-radial-glow 280ms ease-out forwards;
     }
 
     .mobile-stage-list {

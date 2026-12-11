@@ -18,7 +18,7 @@
     onSelectNav: (nav: NavView) => void;
     onSearchChange: (q: string) => void;
     onSelectNote: (id: string) => void;
-    onCreateNote: (origin?: { x: number; y: number; radius?: number }) => void;
+    onCreateNote: () => void;
     onTogglePin: (id: string) => void;
     onSoftDelete: (id: string) => void;
     onRestore: (id: string) => void;
@@ -283,18 +283,28 @@
   const isTrash = $derived(activeNav === 'trash');
   const isSearchOpen = $derived(searchExpanded || searchQuery.length > 0);
 
-  // 备忘录列表默认严格按时间倒序排序（废纸篓按删除时间倒序，常规按更新时间倒序）
+  // 常规列表按时间倒序（废纸篓按删除时间倒序）；置顶列表按置顶顺序倒序（最后置顶排最上）
+  function comparePinnedOrder(a: Note, b: Note): number {
+    const pinDiff = (b.pinned_at ?? b.updated_at) - (a.pinned_at ?? a.updated_at);
+    return pinDiff !== 0 ? pinDiff : b.updated_at - a.updated_at;
+  }
+
   const sortedNotes = $derived.by(() => {
     return [...notes].sort((a, b) => {
       if (isTrash) {
         return (b.deleted_at ?? b.updated_at) - (a.deleted_at ?? a.updated_at);
+      }
+      if (activeNav === 'pinned') {
+        return comparePinnedOrder(a, b);
       }
       return b.updated_at - a.updated_at;
     });
   });
 
   const pinnedNotes = $derived(
-    isTrash || activeNav === 'pinned' ? [] : sortedNotes.filter((n) => n.is_pinned)
+    isTrash || activeNav === 'pinned'
+      ? []
+      : notes.filter((n) => n.is_pinned).sort(comparePinnedOrder)
   );
   const regularNotes = $derived(
     isTrash || activeNav === 'pinned' ? sortedNotes : sortedNotes.filter((n) => !n.is_pinned)
@@ -1656,20 +1666,15 @@
     </div>
   {:else if !isTrash && !(isMobile && isSearchOpen)}
     <div class="min-[560px]:hidden mobile-fab-scrim pointer-events-none absolute inset-x-0 bottom-0 h-24 z-10"></div>
-    <div class="min-[560px]:hidden pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center">
+    <div class="min-[560px]:hidden pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-end pr-5">
       <button
         type="button"
         data-keep-draft="true"
         class="pointer-events-auto create-note-fab w-14 h-14 rounded-full flex items-center justify-center"
         aria-label="新建备忘录"
-        onclick={(e) => {
+        onclick={() => {
           triggerMobileHaptic();
-          const rect = (e.currentTarget as HTMLButtonElement).getBoundingClientRect();
-          onCreateNote({
-            x: rect.left + rect.width / 2,
-            y: rect.top + rect.height / 2,
-            radius: Math.max(rect.width, rect.height) / 2,
-          });
+          onCreateNote();
         }}
       >
         <svg

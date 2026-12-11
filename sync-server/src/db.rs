@@ -98,6 +98,7 @@ impl ServerDb {
                     folder_id TEXT,
                     content TEXT NOT NULL DEFAULT '',
                     is_pinned INTEGER NOT NULL DEFAULT 0,
+                    pinned_at INTEGER,
                     version INTEGER NOT NULL DEFAULT 1,
                     updated_at INTEGER NOT NULL,
                     deleted_at INTEGER,
@@ -132,6 +133,28 @@ impl ServerDb {
                 ",
             )
             .map_err(|e| format!("failed to initialize server schema: {e}"))?;
+        self.ensure_column("notes", "pinned_at", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, col_name: &str, col_def: &str) -> Result<(), String> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self
+            .conn
+            .prepare(&pragma)
+            .map_err(|e| format!("failed to inspect {table} table: {e}"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("failed to read {table} columns: {e}"))?
+            .filter_map(Result::ok)
+            .any(|col| col == col_name);
+
+        if !exists {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}");
+            self.conn
+                .execute(&alter, [])
+                .map_err(|e| format!("failed to add {col_name} column to {table}: {e}"))?;
+        }
         Ok(())
     }
 
@@ -404,15 +427,21 @@ impl ServerDb {
                     } else {
                         (item.content.clone(), item.deleted_at, None)
                     };
+                    let pinned_at = if item.is_pinned && purged_at.is_none() {
+                        item.pinned_at.or(Some(item.updated_at))
+                    } else {
+                        None
+                    };
                     tx.execute(
-                        "INSERT INTO notes (user_id, id, folder_id, content, is_pinned, version, updated_at, deleted_at, purged_at, server_seq, encryption_version)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10)",
+                        "INSERT INTO notes (user_id, id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at, purged_at, server_seq, encryption_version)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             user_id,
                             item.id,
                             item.folder_id,
                             content,
                             i64::from(item.is_pinned),
+                            pinned_at,
                             item.updated_at,
                             deleted_at,
                             purged_at,
@@ -445,7 +474,7 @@ impl ServerDb {
                         let del_ts = item.deleted_at.unwrap_or(p_ts);
                         tx.execute(
                             "UPDATE notes
-                             SET content = '', is_pinned = 0, version = ?1, updated_at = ?2,
+                             SET content = '', is_pinned = 0, pinned_at = NULL, version = ?1, updated_at = ?2,
                                  deleted_at = ?3, purged_at = ?4, server_seq = ?5
                              WHERE user_id = ?6 AND id = ?7",
                             params![next_version, p_ts, del_ts, p_ts, seq, user_id, item.id],
@@ -468,9 +497,15 @@ impl ServerDb {
                         continue;
                     }
 
+                    let next_pinned_at = if item.is_pinned {
+                        item.pinned_at.or(server.pinned_at).or(Some(item.updated_at))
+                    } else {
+                        None
+                    };
                     let same_payload = server.folder_id == item.folder_id
                         && server.content == item.content
                         && server.is_pinned == item.is_pinned
+                        && server.pinned_at == next_pinned_at
                         && server.deleted_at == item.deleted_at
                         && server.encryption_version == item.encryption_version;
 
@@ -492,13 +527,14 @@ impl ServerDb {
                         let next_version = server.version + 1;
                         tx.execute(
                             "UPDATE notes
-                             SET folder_id = ?1, content = ?2, is_pinned = ?3, version = ?4,
-                                 updated_at = ?5, deleted_at = ?6, server_seq = ?7, encryption_version = ?8
-                             WHERE user_id = ?9 AND id = ?10",
+                             SET folder_id = ?1, content = ?2, is_pinned = ?3, pinned_at = ?4, version = ?5,
+                                 updated_at = ?6, deleted_at = ?7, server_seq = ?8, encryption_version = ?9
+                             WHERE user_id = ?10 AND id = ?11",
                             params![
                                 item.folder_id,
                                 item.content,
                                 i64::from(item.is_pinned),
+                                next_pinned_at,
                                 next_version,
                                 item.updated_at,
                                 item.deleted_at,
@@ -626,7 +662,7 @@ impl ServerDb {
         let mut n_stmt = self
             .conn
             .prepare(
-                "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at, purged_at, server_seq, encryption_version
+                "SELECT id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at, purged_at, server_seq, encryption_version
                  FROM notes
                  WHERE user_id = ?1 AND server_seq > ?2 AND server_seq <= ?3
                  ORDER BY server_seq ASC",
@@ -825,7 +861,7 @@ fn load_folder(tx: &Transaction<'_>, user_id: &str, id: &str) -> Result<Option<S
 
 fn load_note(tx: &Transaction<'_>, user_id: &str, id: &str) -> Result<Option<SyncNote>, String> {
     tx.query_row(
-        "SELECT id, folder_id, content, is_pinned, version, updated_at, deleted_at, purged_at, server_seq, encryption_version
+        "SELECT id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at, purged_at, server_seq, encryption_version
          FROM notes WHERE user_id = ?1 AND id = ?2",
         params![user_id, id],
         map_sync_note,
@@ -854,12 +890,13 @@ fn map_sync_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncNote> {
         folder_id: row.get(1)?,
         content: row.get(2)?,
         is_pinned: row.get::<_, i64>(3)? != 0,
-        version: row.get(4)?,
-        updated_at: row.get(5)?,
-        deleted_at: row.get(6)?,
-        purged_at: row.get(7)?,
-        server_seq: row.get(8)?,
-        encryption_version: row.get(9)?,
+        pinned_at: row.get(4)?,
+        version: row.get(5)?,
+        updated_at: row.get(6)?,
+        deleted_at: row.get(7)?,
+        purged_at: row.get(8)?,
+        server_seq: row.get(9)?,
+        encryption_version: row.get(10)?,
     })
 }
 

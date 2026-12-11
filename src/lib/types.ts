@@ -3,6 +3,7 @@ export interface Note {
   folder_id: string | null;
   content: string;
   is_pinned: boolean;
+  pinned_at?: number | null;
   version: number;
   updated_at: number;
   deleted_at: number | null;

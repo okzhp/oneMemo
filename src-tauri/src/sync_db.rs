@@ -23,6 +23,7 @@ pub struct PushBatchSnapshot {
 pub struct SyncApplyStats {
     pub folders_changed: usize,
     pub notes_changed: usize,
+    pub attachments_changed: usize,
     pub conflicts_created: usize,
     pub needs_followup_push: bool,
 }
@@ -348,7 +349,7 @@ impl Database {
                 .conn
                 .prepare(
                     "SELECT o.entity_id, o.op, o.base_version, o.updated_at,
-                            n.folder_id, n.content, n.is_pinned, n.updated_at, n.deleted_at, n.encryption_version
+                            n.folder_id, n.content, n.is_pinned, n.pinned_at, n.updated_at, n.deleted_at, n.encryption_version
                      FROM sync_outbox o
                      LEFT JOIN notes n ON n.id = o.entity_id
                      WHERE o.entity_type = 'note'
@@ -370,14 +371,26 @@ impl Database {
                         row.get::<_, Option<i64>>(7)?,
                         row.get::<_, Option<i64>>(8)?,
                         row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<i64>>(10)?,
                     ))
                 })
                 .map_err(|e| format!("failed to query note outbox: {e}"))?;
 
             let mut missing_upsert_ids = Vec::new();
             for row in rows {
-                let (id, op, base_ver, ob_ts, folder_id, content, is_pinned, n_ts, del_at, enc_ver) =
-                    row.map_err(|e| format!("failed to read note outbox row: {e}"))?;
+                let (
+                    id,
+                    op,
+                    base_ver,
+                    ob_ts,
+                    folder_id,
+                    content,
+                    is_pinned,
+                    pinned_at,
+                    n_ts,
+                    del_at,
+                    enc_ver,
+                ) = row.map_err(|e| format!("failed to read note outbox row: {e}"))?;
                 if op == "purge" {
                     snap.note_ts.insert(id.clone(), ob_ts);
                     req.notes.push(NotePushItem {
@@ -385,6 +398,7 @@ impl Database {
                         folder_id: None,
                         content: String::new(),
                         is_pinned: false,
+                        pinned_at: None,
                         base_version: base_ver,
                         updated_at: ob_ts,
                         deleted_at: Some(ob_ts),
@@ -393,11 +407,13 @@ impl Database {
                     });
                 } else if let Some(content) = content {
                     snap.note_ts.insert(id.clone(), ob_ts);
+                    let pinned = is_pinned.unwrap_or(0) != 0;
                     req.notes.push(NotePushItem {
                         id,
                         folder_id,
                         content,
-                        is_pinned: is_pinned.unwrap_or(0) != 0,
+                        is_pinned: pinned,
+                        pinned_at: if pinned { pinned_at } else { None },
                         base_version: base_ver,
                         updated_at: n_ts.unwrap_or(ob_ts),
                         deleted_at: del_at,
@@ -574,15 +590,20 @@ impl Database {
             }
         }
 
-        // 3. 应用图片附件元信息（本地缺失时记入 remote_attachments 供按需懒下载）
+        // 3. 应用图片附件元信息（本地缺失时记入 remote_attachments 供同步预取或按需懒下载）
         for att in &resp.attachments {
             if att.deleted_at.is_some() {
-                let _ = self
+                let del_local = self
                     .conn
-                    .execute("DELETE FROM attachments WHERE id = ?1", params![att.id]);
-                let _ = self
+                    .execute("DELETE FROM attachments WHERE id = ?1", params![att.id])
+                    .unwrap_or(0);
+                let del_remote = self
                     .conn
-                    .execute("DELETE FROM remote_attachments WHERE id = ?1", params![att.id]);
+                    .execute("DELETE FROM remote_attachments WHERE id = ?1", params![att.id])
+                    .unwrap_or(0);
+                if del_local > 0 || del_remote > 0 {
+                    stats.attachments_changed += 1;
+                }
             } else {
                 let exists_locally: bool = self
                     .conn
@@ -607,6 +628,7 @@ impl Database {
                             ],
                         )
                         .map_err(|e| format!("failed to store remote attachment meta: {e}"))?;
+                    stats.attachments_changed += 1;
                 }
             }
         }
@@ -637,6 +659,54 @@ impl Database {
             )
             .optional()
             .map_err(|e| format!("failed to query remote attachment meta: {e}"))
+    }
+
+    /// 列出尚未缓存到本地 SQLite 的远端附件（仅限本地存在对应未彻底删除的备忘录）
+    pub fn list_pending_remote_attachments(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<RemoteAttachmentMeta>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.id, r.note_id, r.mime_type, r.width, r.height, r.created_at
+                 FROM remote_attachments r
+                 INNER JOIN notes n ON n.id = r.note_id
+                 LEFT JOIN attachments a ON a.id = r.id
+                 WHERE r.deleted_at IS NULL AND a.id IS NULL
+                 ORDER BY r.created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed to query pending remote attachments: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(RemoteAttachmentMeta {
+                    id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    mime_type: row.get(2)?,
+                    width: row.get(3)?,
+                    height: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("failed to map pending remote attachments: {e}"))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("failed to collect pending remote attachments: {e}"))
+    }
+
+    /// 按正文中的 `attachment://<id>` 引用反查所属备忘录 ID（用于直连下载远端附件兜底）
+    pub fn find_note_id_referencing_attachment(&self, id: &str) -> Result<Option<String>, String> {
+        let pattern = format!("%attachment://{id}%");
+        self.conn
+            .query_row(
+                "SELECT id FROM notes WHERE content LIKE ?1 LIMIT 1",
+                params![pattern],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to find note referencing attachment: {e}"))
     }
 
     /// 缓存从云端懒下载的图片附件到本地 SQLite（不写入 sync_outbox）
@@ -833,10 +903,24 @@ impl Database {
             None => None,
         };
 
-        if let Some(local) = self.get_note(&note.id)? {
+        let existing_local = self.get_note(&note.id)?;
+        // 兼容旧版未返回 pinned_at 的服务端：若云端置顶但无 pinned_at，优先保留本地 pinned_at，新置顶则取当前时间
+        let effective_pinned_at = if note.is_pinned {
+            note.pinned_at.or_else(|| {
+                existing_local
+                    .as_ref()
+                    .filter(|l| l.is_pinned)
+                    .and_then(|l| l.pinned_at)
+            }).or_else(|| Some(now_ms()))
+        } else {
+            None
+        };
+
+        if let Some(local) = existing_local {
             if local.folder_id == safe_folder_id
                 && local.content == note.content
                 && local.is_pinned == note.is_pinned
+                && local.pinned_at == effective_pinned_at
                 && local.version == note.version
                 && local.updated_at == note.updated_at
                 && local.deleted_at == note.deleted_at
@@ -847,12 +931,13 @@ impl Database {
 
         self.conn
             .execute(
-                "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at, encryption_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO notes (id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at, encryption_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                    folder_id = excluded.folder_id,
                    content = excluded.content,
                    is_pinned = excluded.is_pinned,
+                   pinned_at = excluded.pinned_at,
                    version = excluded.version,
                    updated_at = excluded.updated_at,
                    deleted_at = excluded.deleted_at,
@@ -862,6 +947,7 @@ impl Database {
                     safe_folder_id,
                     note.content,
                     i64::from(note.is_pinned),
+                    effective_pinned_at,
                     note.version,
                     note.updated_at,
                     note.deleted_at,
@@ -889,15 +975,21 @@ impl Database {
                 let copy_content = append_conflict_suffix(&local_note.content);
                 let ts = now_ms();
 
+                let copy_pinned_at = if local_note.is_pinned {
+                    Some(ts)
+                } else {
+                    None
+                };
                 self.conn
                     .execute(
-                        "INSERT INTO notes (id, folder_id, content, is_pinned, version, updated_at, deleted_at, encryption_version)
-                         VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, 0)",
+                        "INSERT INTO notes (id, folder_id, content, is_pinned, pinned_at, version, updated_at, deleted_at, encryption_version)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, NULL, 0)",
                         params![
                             copy_id,
                             local_note.folder_id,
                             copy_content,
                             i64::from(local_note.is_pinned),
+                            copy_pinned_at,
                             ts
                         ],
                     )
@@ -989,6 +1081,7 @@ mod tests {
                     folder_id: None,
                     content: "# 会议纪要\n另一设备已同步版本".to_string(),
                     is_pinned: true,
+                    pinned_at: Some(now_ms()),
                     version: 4,
                     updated_at: now_ms(),
                     deleted_at: None,
@@ -1032,6 +1125,7 @@ mod tests {
                 folder_id: None,
                 content: "# 来自云端\n内容".to_string(),
                 is_pinned: false,
+                pinned_at: None,
                 version: 1,
                 updated_at: 1000,
                 deleted_at: None,
@@ -1055,6 +1149,7 @@ mod tests {
                 folder_id: None,
                 content: String::new(),
                 is_pinned: false,
+                pinned_at: None,
                 version: 2,
                 updated_at: 2000,
                 deleted_at: Some(2000),

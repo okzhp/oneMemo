@@ -172,66 +172,8 @@
   let pinnedGroupOpen = $state(initialUiState.pinned_open);
   let mobileSidebarOpen = $state(false);
   let mobileStage = $state<'list' | 'editor'>('list');
-  let mobileEditorEntry = $state<'none' | 'slide' | 'radial'>('none');
-  let mobileCreateReveal = $state<{
-    x: number;
-    y: number;
-    startR: number;
-    endR: number;
-  } | null>(null);
-  let mobileCreateRevealTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingFocusTitleAfterReveal = false;
+  let mobileEditorEntry = $state<'none' | 'slide'>('none');
   let theme = $state<ThemePreference>(initialUiState.theme);
-
-  function cancelMobileCreateReveal(): void {
-    if (mobileCreateRevealTimer) {
-      clearTimeout(mobileCreateRevealTimer);
-      mobileCreateRevealTimer = null;
-    }
-    pendingFocusTitleAfterReveal = false;
-    mobileCreateReveal = null;
-    if (mobileEditorEntry === 'radial') {
-      mobileEditorEntry = 'none';
-    }
-  }
-
-  function finishMobileCreateReveal(): void {
-    if (mobileCreateRevealTimer) {
-      clearTimeout(mobileCreateRevealTimer);
-      mobileCreateRevealTimer = null;
-    }
-    const shouldFocus = pendingFocusTitleAfterReveal;
-    pendingFocusTitleAfterReveal = false;
-    mobileCreateReveal = null;
-    mobileEditorEntry = 'none';
-    if (shouldFocus && mobileStage === 'editor') {
-      void tick().then(() => {
-        noteEditorRef?.focusTitle();
-      });
-    }
-  }
-
-  function startMobileCreateReveal(origin?: { x: number; y: number; radius?: number }): boolean {
-    cancelMobileCreateReveal();
-    if (!origin || viewportWidth >= MOBILE_BREAKPOINT || mobileStage !== 'list') return false;
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return false;
-
-    const shellRect = shellEl?.getBoundingClientRect();
-    const x = Math.round(origin.x - (shellRect?.left ?? 0));
-    const y = Math.round(origin.y - (shellRect?.top ?? 0));
-    const w = shellRect?.width ?? window.innerWidth;
-    const h = shellRect?.height ?? window.innerHeight;
-    const startR = Math.max(18, Math.round(origin.radius ?? 28));
-    const endR = Math.ceil(Math.hypot(Math.max(x, w - x), Math.max(y, h - y))) + 12;
-
-    mobileEditorEntry = 'radial';
-    pendingFocusTitleAfterReveal = true;
-    mobileCreateReveal = { x, y, startR, endR };
-    mobileCreateRevealTimer = setTimeout(() => {
-      finishMobileCreateReveal();
-    }, 430);
-    return true;
-  }
 
   let uiStateHydrated = $state(false);
   let uiStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -271,6 +213,7 @@
     {
       adoptNoteId: (oldId: string, newId: string) => void;
       syncExternalContent: (noteId: string, content: string) => void;
+      retryUnresolvedImages: () => void;
       focusTitle: () => void;
       openFind: () => void;
       dismissOverlays: () => boolean;
@@ -784,7 +727,6 @@
 
   function handleSelectNav(nav: NavView): void {
     markSkipWindowClickEmptyCheck();
-    cancelMobileCreateReveal();
     mobileEditorEntry = 'none';
     activeNav = nav;
     mobileSidebarOpen = false;
@@ -808,21 +750,14 @@
     }, 90);
   }
 
-  async function handleCreateNote(origin?: {
-    x: number;
-    y: number;
-    radius?: number;
-  }): Promise<void> {
+  async function handleCreateNote(): Promise<void> {
     // 若当前已有空新建草稿，直接聚焦标题，避免重复生成空草稿
     if (draftNote) {
       if (isNoteContentEmpty(draftNote.content)) {
-        const revealed = startMobileCreateReveal(origin);
-        if (!revealed) mobileEditorEntry = 'slide';
+        mobileEditorEntry = 'none';
         mobileStage = 'editor';
         await tick();
-        if (!revealed) {
-          noteEditorRef?.focusTitle();
-        }
+        noteEditorRef?.focusTitle();
         return;
       }
       await materializeDraftNow();
@@ -849,25 +784,24 @@
         ? activeNav
         : null;
 
+    const now = Date.now();
     const draft: Note = {
-      id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: `draft_${now}_${Math.random().toString(36).slice(2, 7)}`,
       folder_id: folderId,
       content: '# \n',
       is_pinned: activeNav === 'pinned',
+      pinned_at: activeNav === 'pinned' ? now : null,
       version: 0,
-      updated_at: Date.now(),
+      updated_at: now,
       deleted_at: null,
     };
 
-    const revealed = startMobileCreateReveal(origin);
-    if (!revealed) mobileEditorEntry = 'slide';
+    mobileEditorEntry = 'none';
     draftNote = draft;
     activeNoteId = draft.id;
     mobileStage = 'editor';
     await tick();
-    if (!revealed) {
-      noteEditorRef?.focusTitle();
-    }
+    noteEditorRef?.focusTitle();
   }
 
   function handleChangeContent(noteId: string, content: string): void {
@@ -906,8 +840,9 @@
 
   async function handleTogglePin(noteId: string): Promise<void> {
     if (draftNote && draftNote.id === noteId) {
-      draftNote = { ...draftNote, is_pinned: !draftNote.is_pinned };
-      showToast(draftNote.is_pinned ? '已设为置顶' : '已取消置顶');
+      const nextPinned = !draftNote.is_pinned;
+      draftNote = { ...draftNote, is_pinned: nextPinned, pinned_at: nextPinned ? Date.now() : null };
+      showToast(nextPinned ? '已设为置顶' : '已取消置顶');
       return;
     }
     const updated = await memoApi.togglePinNote(noteId);
@@ -1104,7 +1039,7 @@
     let updatedCount = 0;
 
     if (draftNote && ids.includes(draftNote.id) && draftNote.is_pinned !== pinned) {
-      draftNote = { ...draftNote, is_pinned: pinned };
+      draftNote = { ...draftNote, is_pinned: pinned, pinned_at: pinned ? Date.now() : null };
       updatedCount += 1;
     }
 
@@ -1266,7 +1201,6 @@
   }
 
   function leaveMobileEditor(): void {
-    cancelMobileCreateReveal();
     mobileEditorEntry = 'none';
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
@@ -1435,10 +1369,14 @@
         if (updatedActive) {
           if (!pendingSaves.has(updatedActive.id) && !inflightSaves.has(updatedActive.id)) {
             noteEditorRef?.syncExternalContent(updatedActive.id, updatedActive.content);
+          } else {
+            noteEditorRef?.retryUnresolvedImages();
           }
         } else {
           activeNoteId = mergedVisible[0]?.id ?? null;
         }
+      } else {
+        noteEditorRef?.retryUnresolvedImages();
       }
     } finally {
       syncRefreshing = false;
@@ -1514,7 +1452,15 @@
 
       void listen<SyncStatus>('sync-status-changed', (event) => {
         if (disposed) return;
+        const prevState = syncStatus.state;
+        const prevWs = syncStatus.ws_connected;
         syncStatus = event.payload;
+        if (
+          (prevState !== 'idle' && event.payload.state === 'idle') ||
+          (!prevWs && event.payload.ws_connected)
+        ) {
+          noteEditorRef?.retryUnresolvedImages();
+        }
       }).then((fn) => {
         if (disposed) fn();
         else unlistenSyncStatus = fn;
@@ -1523,9 +1469,16 @@
 
     const onOnline = () => {
       if (syncStatus.configured) {
-        void memoApi.syncNow().catch(() => {
-          // status updated via sync-status-changed event
-        });
+        void memoApi
+          .syncNow()
+          .then(() => {
+            noteEditorRef?.retryUnresolvedImages();
+          })
+          .catch(() => {
+            // status updated via sync-status-changed event
+          });
+      } else {
+        noteEditorRef?.retryUnresolvedImages();
       }
     };
 
@@ -1535,9 +1488,6 @@
 
     const onWindowResize = () => {
       viewportWidth = window.innerWidth;
-      if (viewportWidth >= MOBILE_BREAKPOINT && mobileCreateReveal) {
-        cancelMobileCreateReveal();
-      }
       if (viewportWidth >= SIDEBAR_INLINE_MIN_WIDTH && mobileSidebarOpen) {
         mobileSidebarOpen = false;
       }
@@ -1632,8 +1582,17 @@
         void flushAllPendingSaves();
       }
     };
-    // 全局禁用 WebView / 浏览器默认系统右键菜单，仅保留应用自定义右键菜单
+    // 桌面端禁用 WebView / 浏览器默认系统右键菜单；移动端保留编辑区/输入框原生复制剪切粘贴菜单
     const onContextMenu = (e: MouseEvent) => {
+      const isTouch =
+        viewportWidth < MOBILE_BREAKPOINT ||
+        Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+      if (isTouch) {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('.editor-doc-root, [contenteditable="true"], textarea, input')) {
+          return;
+        }
+      }
       e.preventDefault();
     };
 
@@ -1747,9 +1706,7 @@
   <div
     class="{mobileStage === 'list'
       ? 'flex mobile-stage-list'
-      : mobileCreateReveal
-        ? 'flex pointer-events-none min-[560px]:pointer-events-auto'
-        : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0"
+      : 'hidden min-[560px]:flex'} h-full w-full min-[560px]:w-auto shrink-0"
   >
     <NoteList
       bind:this={noteListRef}
@@ -1789,7 +1746,7 @@
         mobileEditorEntry = 'slide';
         mobileStage = 'editor';
       }}
-      onCreateNote={(origin) => void handleCreateNote(origin)}
+      onCreateNote={() => void handleCreateNote()}
       onTogglePin={(id) => void handleTogglePin(id)}
       onSoftDelete={(id) => void requestSoftDelete(id)}
       onRestore={(id) => void handleRestore(id)}
@@ -1835,20 +1792,13 @@
 
   <div
     bind:this={editorWrapEl}
-    class="{mobileCreateReveal
-      ? 'flex mobile-create-radial-overlay'
-      : mobileStage === 'editor'
-        ? mobileEditorEntry === 'slide'
-          ? 'flex mobile-stage-editor'
-          : 'flex'
-        : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
-    style={mobileCreateReveal
-      ? `--reveal-x: ${mobileCreateReveal.x}px; --reveal-y: ${mobileCreateReveal.y}px; --reveal-start-r: ${mobileCreateReveal.startR}px; --reveal-end-r: ${mobileCreateReveal.endR}px;`
-      : undefined}
+    class="{mobileStage === 'editor'
+      ? mobileEditorEntry === 'slide'
+        ? 'flex mobile-stage-editor'
+        : 'flex'
+      : 'hidden min-[560px]:flex'} flex-1 min-w-0 pane-editor h-full"
     onanimationend={(e) => {
-      if (e.target === e.currentTarget && e.animationName === 'mobile-create-radial-reveal') {
-        finishMobileCreateReveal();
-      } else if (e.target === e.currentTarget && e.animationName === 'mobile-enter-editor') {
+      if (e.target === e.currentTarget && e.animationName === 'mobile-enter-editor') {
         mobileEditorEntry = 'none';
       }
     }}

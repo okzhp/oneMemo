@@ -1,4 +1,21 @@
 <script lang="ts">
+  import { memoApi } from '../api';
+  import {
+    consumeSlashTokenInBlock,
+    detectMarkdownShortcut,
+    detectSlashTrigger,
+    extractAfterHtml,
+    extractBeforeHtml,
+    extractSelectedTextAcrossBlocks,
+    findDocBlockEl,
+    getDocBlockIdx,
+    getRangeDocSpan,
+    isCaretAtBlockEnd,
+    isCaretAtBlockStart,
+    setCaretInBlock,
+    splitBlockHtmlAtRange,
+    tryConvertBacktickInlineCode,
+  } from '../editor/docSelection';
   import { isImeConfirmEvent } from '../editor/ime';
   import { deleteStoredAttachment, processAndStoreImage, resolveImageSrc } from '../editor/image';
   import {
@@ -7,6 +24,7 @@
     extractNoteMeta,
     markdownToBlocks,
     nextBlockId,
+    sanitizeInlineHtml,
     stripHtmlToText,
   } from '../editor/markdown';
   import {
@@ -75,9 +93,9 @@
   let blocks = $state<EditorBlock[]>([]);
   let loadedNoteId = $state<string | null>(null);
   let domRevision = $state(0);
+  let docMountKey = $state(0);
   let activeBlockIdx = $state(0);
   let selectedRange = $state<{ start: number; end: number } | null>(null);
-  let isDragSelecting = $state(false);
   let copiedCodeBlockId = $state<string | null>(null);
   let showFormatBar = $state(false);
   let mobileTablePickerOpen = $state(false);
@@ -94,12 +112,12 @@
   let blocksRootEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
-  // Mouse cross-block drag selection tracking
-  let dragOriginIdx = -1;
-  let dragOriginY = 0;
-  let dragStartedInsideBlock = false;
-  let dragPointerActive = false;
-  let suppressNextClick = false;
+  // Unified contenteditable document tracking (non-reactive DOM caches)
+  let docComposing = false;
+  let docCompEndAt: number | null = null;
+  let docBlockEls: Record<string, HTMLElement | undefined> = {};
+  let docBlockSyncedHtml: Record<string, string> = {};
+  let docSlashSpan: { blockId: string; endOffset: number; length: number } | null = null;
 
   // Folder picker downward popover state (replaces native <select> whose macOS menu opens upward/centered)
   let folderMenuOpen = $state(false);
@@ -140,8 +158,18 @@
   let currentMarkdown = '';
   let lastHistoryPushAt = 0;
 
+  // Desktop floating scroll-to-top / scroll-to-bottom controls
+  const SCROLL_EDGE_THRESHOLD = 12;
+  let canScrollTop = $state(false);
+  let canScrollBottom = $state(false);
+  let scrollTopBtnEl = $state<HTMLButtonElement | null>(null);
+  let scrollBottomBtnEl = $state<HTMLButtonElement | null>(null);
+  let scrollAnimRaf: number | null = null;
+
   // Image resolution cache map & Lightbox <dialog>
   let resolvedImages = $state<Record<string, string>>({});
+  let failedImages = $state<Record<string, boolean>>({});
+  const hydratingImages = new Set<string>();
   let lightboxSrc = $state('');
   let lightboxAlt = $state('');
   let lightboxDialogEl = $state<HTMLDialogElement | null>(null);
@@ -298,7 +326,10 @@
     if (loadedNoteId !== noteId) return;
     const parsedBlocks = markdownToBlocks(content);
     const nextMd = blocksToMarkdown(parsedBlocks);
-    if (nextMd === currentMarkdown) return;
+    if (nextMd === currentMarkdown) {
+      retryUnresolvedImages();
+      return;
+    }
 
     const reconciled = reconcileExternalBlocks(blocks, parsedBlocks);
     blocks = reconciled;
@@ -307,7 +338,17 @@
     if (selectedRange && selectedRange.end >= reconciled.length) {
       selectedRange = null;
     }
-    hydrateImages(reconciled);
+    hydrateImages(reconciled, true);
+  }
+
+  export function retryUnresolvedImages(): void {
+    if (blocks.length === 0) return;
+    const hasPending = blocks.some(
+      (b) => b.type === 'image' && b.src.startsWith('attachment://') && !resolvedImages[b.src]
+    );
+    if (hasPending) {
+      hydrateImages(blocks, true);
+    }
   }
 
   export function focusTitle(): void {
@@ -511,6 +552,8 @@
       domRevision += 1;
       activeBlockIdx = 0;
       selectedRange = null;
+      docSlashSpan = null;
+      failedImages = {};
       closeFind();
       closeEditorContextMenu();
       closeMoreMenu();
@@ -520,6 +563,134 @@
       mobileTablePickerOpen = false;
       hydrateImages(blocks);
     }
+  });
+
+  function cancelSmoothScroll(): void {
+    if (scrollAnimRaf !== null) {
+      cancelAnimationFrame(scrollAnimRaf);
+      scrollAnimRaf = null;
+    }
+  }
+
+  function updateEditorScrollState(): void {
+    if (!scrollerEl || !note) {
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+    const maxScroll = scrollerEl.scrollHeight - scrollerEl.clientHeight;
+    if (maxScroll <= SCROLL_EDGE_THRESHOLD) {
+      if (document.activeElement === scrollTopBtnEl || document.activeElement === scrollBottomBtnEl) {
+        editorSectionEl?.focus({ preventScroll: true });
+      }
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+
+    const nextTop = scrollerEl.scrollTop > SCROLL_EDGE_THRESHOLD;
+    const nextBottom = scrollerEl.scrollTop < maxScroll - SCROLL_EDGE_THRESHOLD;
+
+    if (!nextTop && document.activeElement === scrollTopBtnEl) {
+      editorSectionEl?.focus({ preventScroll: true });
+    }
+    if (!nextBottom && document.activeElement === scrollBottomBtnEl) {
+      editorSectionEl?.focus({ preventScroll: true });
+    }
+
+    canScrollTop = nextTop;
+    canScrollBottom = nextBottom;
+  }
+
+  function smoothScrollEditorTo(target: 'top' | 'bottom'): void {
+    if (!scrollerEl) return;
+    cancelSmoothScroll();
+
+    const el = scrollerEl;
+    const startTop = el.scrollTop;
+    const initialMax = Math.max(0, el.scrollHeight - el.clientHeight);
+    const initialDest = target === 'top' ? 0 : initialMax;
+    const distance = Math.abs(initialDest - startTop);
+
+    if (distance < 1) {
+      updateEditorScrollState();
+      return;
+    }
+
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      el.scrollTop = initialDest;
+      updateEditorScrollState();
+      return;
+    }
+
+    const duration = Math.min(520, Math.max(280, Math.round(240 + distance * 0.12)));
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      if (scrollerEl !== el) {
+        scrollAnimRaf = null;
+        return;
+      }
+      const elapsed = now - startTime;
+      const progress = Math.min(1, elapsed / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const liveDest = target === 'top' ? 0 : Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = startTop + (liveDest - startTop) * eased;
+      updateEditorScrollState();
+
+      if (progress < 1) {
+        scrollAnimRaf = requestAnimationFrame(step);
+      } else {
+        el.scrollTop = liveDest;
+        scrollAnimRaf = null;
+        updateEditorScrollState();
+      }
+    };
+
+    scrollAnimRaf = requestAnimationFrame(step);
+  }
+
+  $effect(() => {
+    const el = scrollerEl;
+    const root = blocksRootEl;
+    void loadedNoteId;
+    void blocks;
+    void resolvedImages;
+
+    if (!el || !note) {
+      cancelSmoothScroll();
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+
+    const raf = requestAnimationFrame(updateEditorScrollState);
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            updateEditorScrollState();
+          })
+        : null;
+    ro?.observe(el);
+    if (root) ro?.observe(root);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  });
+
+  $effect(() => {
+    const el = scrollerEl;
+    if (!el) return;
+    const stopAnim = () => cancelSmoothScroll();
+    el.addEventListener('wheel', stopAnim, { passive: true });
+    el.addEventListener('touchstart', stopAnim, { passive: true });
+    return () => {
+      cancelSmoothScroll();
+      el.removeEventListener('wheel', stopAnim);
+      el.removeEventListener('touchstart', stopAnim);
+    };
   });
 
   $effect(() => {
@@ -725,6 +896,11 @@
     }
   }
 
+  function isTouchLikeViewport(): boolean {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth < 560 || Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  }
+
   function handleEditorContextMenu(e: MouseEvent): void {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -743,7 +919,13 @@
       return;
     }
 
-    // 2. 右键选中文字（跨块全选 / 代码块与输入框选区 / 富文本块内原生选区）
+    // 移动端保留系统原生文字选区菜单（复制 / 剪切 / 粘贴 / 全选）
+    if (isTouchLikeViewport()) {
+      if (editorContext) closeEditorContextMenu();
+      return;
+    }
+
+    // 2. 桌面端右键选中文字（统一文档跨行选区 / 代码块与输入框选区 / 表格单元格选区）
     let selectedText = '';
     if (selectedRange) {
       selectedText = blocksToMarkdown(getSelectedBlocksSlice());
@@ -757,11 +939,16 @@
       const sel = window.getSelection();
       if (
         sel &&
+        sel.rangeCount > 0 &&
         !sel.isCollapsed &&
         sel.anchorNode &&
         editorSectionEl?.contains(sel.anchorNode)
       ) {
-        selectedText = sel.toString();
+        const range = sel.getRangeAt(0);
+        selectedText =
+          blocksRootEl && blocksRootEl.contains(sel.anchorNode)
+            ? extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks)
+            : sel.toString();
       }
     }
 
@@ -805,16 +992,52 @@
     });
   }
 
+  function blobToBase64(blob: Blob): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const comma = res.indexOf(',');
+        if (comma >= 0) resolve(res.slice(comma + 1));
+        else reject(new Error('invalid data url'));
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('read blob failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function isDesktopTauriRuntime(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      '__TAURI_INTERNALS__' in window &&
+      !/android|iphone|ipad|ipod/i.test(navigator.userAgent)
+    );
+  }
+
   async function copyImageToClipboard(
     src: string,
     existingImg: HTMLImageElement | null
   ): Promise<void> {
+    // 桌面端 Tauri 优先走系统原生剪贴板命令，绕过 WKWebView / WebView2 瞬态激活与自定义协议限制
+    if (isDesktopTauriRuntime()) {
+      try {
+        const pngBlob = await imageToPngBlob(src, existingImg);
+        const pngBase64 = await blobToBase64(pngBlob);
+        await memoApi.copyImageToClipboard(pngBase64);
+        onNotify('已复制图片');
+        return;
+      } catch {
+        // 原生写入失败时降级到 Web Clipboard API
+      }
+    }
+
     try {
       if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
         throw new Error('clipboard image write unsupported');
       }
-      const pngBlob = await imageToPngBlob(src, existingImg);
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      // 同步将 Promise 传入 ClipboardItem，避免 Safari / WKWebView 异步等待后丢失用户手势激活
+      const pngBlobPromise = imageToPngBlob(src, existingImg);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlobPromise })]);
       onNotify('已复制图片');
     } catch {
       onNotify('复制图片失败，请重试');
@@ -913,15 +1136,39 @@
     };
   });
 
-  function hydrateImages(list: EditorBlock[]): void {
+  function hydrateImages(list: EditorBlock[], forceRetry = false): void {
     for (const blk of list) {
-      if (blk.type === 'image' && !resolvedImages[blk.src]) {
-        void resolveImageSrc(blk.src).then((url) => {
-          if (url) {
-            resolvedImages = { ...resolvedImages, [blk.src]: url };
-          }
-        });
+      if (blk.type !== 'image' || !blk.src.startsWith('attachment://')) continue;
+      if (resolvedImages[blk.src] || hydratingImages.has(blk.src)) continue;
+      if (!forceRetry && failedImages[blk.src]) continue;
+
+      if (failedImages[blk.src]) {
+        const nextFailed = { ...failedImages };
+        delete nextFailed[blk.src];
+        failedImages = nextFailed;
       }
+
+      const targetSrc = blk.src;
+      hydratingImages.add(targetSrc);
+      void resolveImageSrc(targetSrc)
+        .then((url) => {
+          if (url) {
+            resolvedImages = { ...resolvedImages, [targetSrc]: url };
+            if (failedImages[targetSrc]) {
+              const nextFailed = { ...failedImages };
+              delete nextFailed[targetSrc];
+              failedImages = nextFailed;
+            }
+          } else {
+            failedImages = { ...failedImages, [targetSrc]: true };
+          }
+        })
+        .catch(() => {
+          failedImages = { ...failedImages, [targetSrc]: true };
+        })
+        .finally(() => {
+          hydratingImages.delete(targetSrc);
+        });
     }
   }
 
@@ -1043,9 +1290,36 @@
     closeToolbarTablePicker();
     closeFolderMenu();
     closeMoreMenu();
+    selectedRange = null;
+    if (blocksRootEl) {
+      if (!isTrash) {
+        blocksRootEl.focus({ preventScroll: true });
+      }
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(blocksRootEl);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return;
+      }
+    }
     window.getSelection()?.removeAllRanges();
     selectedRange = { start: 0, end: blocks.length - 1 };
     editorSectionEl?.focus({ preventScroll: true });
+  }
+
+  function cleanupUnreferencedImages(removed: EditorBlock[], nextBlocks: EditorBlock[]): void {
+    for (const blk of removed) {
+      if (blk.type === 'image' && blk.src.startsWith('attachment://')) {
+        const stillReferenced =
+          nextBlocks.some((b) => b.type === 'image' && b.src === blk.src) ||
+          undoStack.some((snap) => snap.includes(blk.src));
+        if (!stillReferenced) {
+          void deleteStoredAttachment(blk.src);
+        }
+      }
+    }
   }
 
   function replaceSelectedRange(replacement: EditorBlock[], focusPos: 'start' | 'end' = 'end'): void {
@@ -1066,17 +1340,7 @@
     }
 
     commit(copy, true);
-
-    for (const blk of removed) {
-      if (blk.type === 'image' && blk.src.startsWith('attachment://')) {
-        const stillReferenced =
-          copy.some((b) => b.type === 'image' && b.src === blk.src) ||
-          undoStack.some((snap) => snap.includes(blk.src));
-        if (!stillReferenced) {
-          void deleteStoredAttachment(blk.src);
-        }
-      }
-    }
+    cleanupUnreferencedImages(removed, copy);
 
     const focusIdx =
       replacement.length > 0
@@ -1085,99 +1349,589 @@
     focusBlock(focusIdx, focusPos);
   }
 
-  function findBlockIdxAtY(clientY: number): number {
-    if (!blocksRootEl || blocks.length === 0) return 0;
-    const nodes = blocksRootEl.querySelectorAll<HTMLElement>('[data-block-idx]');
-    if (nodes.length === 0) return 0;
+  // ---------- Unified contenteditable="true" Document Engine ----------
 
-    let closestIdx = 0;
-    let minDist = Number.POSITIVE_INFINITY;
-    for (const node of nodes) {
-      const idx = Number(node.dataset.blockIdx);
-      const rect = node.getBoundingClientRect();
-      if (clientY >= rect.top && clientY <= rect.bottom) {
-        return idx;
+  function isEventInIsolatedDocBlock(target: EventTarget | null): boolean {
+    if (!blocksRootEl || !(target instanceof Node)) return false;
+    let cur: Node | null = target;
+    while (cur && cur !== blocksRootEl) {
+      if (
+        cur instanceof HTMLElement &&
+        (cur.classList.contains('doc-isolated-block') ||
+          cur.getAttribute('contenteditable') === 'false' ||
+          cur instanceof HTMLInputElement ||
+          cur instanceof HTMLTextAreaElement ||
+          cur instanceof HTMLButtonElement)
+      ) {
+        return true;
       }
-      const dist = clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
-      if (dist < minDist) {
-        minDist = dist;
-        closestIdx = idx;
-      }
+      cur = cur.parentNode;
     }
-    return closestIdx;
+    return false;
   }
 
-  function handleScrollerPointerDown(e: PointerEvent): void {
-    if (!note || blocks.length === 0 || e.button !== 0 || e.pointerType !== 'mouse') return;
-    const target = e.target as HTMLElement | null;
-    if (!target) return;
-    if (target.closest('button, input, select, a, [popover], dialog')) return;
+  function syncDocBlock(
+    node: HTMLElement,
+    params: { id: string; html: string; rev: number }
+  ): { update: (next: { id: string; html: string; rev: number }) => void; destroy: () => void } {
+    let currentId = params.id;
+    let currentRev = params.rev;
+    docBlockEls[currentId] = node;
+    node.innerHTML = params.html;
+    docBlockSyncedHtml[currentId] = params.html;
 
-    const blockEl = target.closest<HTMLElement>('[data-block-idx]');
-    dragOriginIdx = blockEl ? Number(blockEl.dataset.blockIdx) : findBlockIdxAtY(e.clientY);
-    dragOriginY = e.clientY;
-    dragStartedInsideBlock = Boolean(blockEl);
-    dragPointerActive = true;
-    isDragSelecting = false;
+    return {
+      update(next) {
+        if (next.id !== currentId) {
+          if (docBlockEls[currentId] === node) delete docBlockEls[currentId];
+          delete docBlockSyncedHtml[currentId];
+          currentId = next.id;
+          docBlockEls[currentId] = node;
+        }
+        const revChanged = next.rev !== currentRev;
+        currentRev = next.rev;
+        const needsSync = revChanged || next.html !== docBlockSyncedHtml[currentId];
+        if (needsSync) {
+          if (node.innerHTML !== next.html) {
+            node.innerHTML = next.html;
+          }
+          docBlockSyncedHtml[currentId] = next.html;
+        }
+      },
+      destroy() {
+        if (docBlockEls[currentId] === node) {
+          delete docBlockEls[currentId];
+        }
+        delete docBlockSyncedHtml[currentId];
+      },
+    };
+  }
 
-    const onWindowMove = (moveEvent: PointerEvent) => {
-      if (!dragPointerActive) return;
-      if ((moveEvent.buttons & 1) === 0) {
-        finishDrag();
+  function deleteCrossBlockRange(range: Range, replacementText = ''): boolean {
+    if (!blocksRootEl || isTrash || blocks.length === 0) return false;
+    const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    if (!span || span.startIdx === span.endIdx) return false;
+
+    const startBlk = blocks[span.startIdx];
+    const endBlk = blocks[span.endIdx];
+    const removed = blocks.slice(span.startIdx, span.endIdx + 1);
+    const copy = [...blocks];
+
+    const beforeHtml =
+      isTextBlock(startBlk) && span.startEl && span.startEl.contains(range.startContainer)
+        ? extractBeforeHtml(span.startEl, range)
+        : '';
+    const afterHtml =
+      isTextBlock(endBlk) && span.endEl && span.endEl.contains(range.endContainer)
+        ? extractAfterHtml(span.endEl, range)
+        : '';
+
+    const insertedHtml = replacementText ? escapeHtml(replacementText) : '';
+    const caretOffset = stripHtmlToText(beforeHtml).length + replacementText.length;
+
+    const mergedBlock: TextBlock = isTextBlock(startBlk)
+      ? { ...startBlk, html: beforeHtml + insertedHtml + afterHtml }
+      : isTextBlock(endBlk)
+        ? {
+            ...endBlk,
+            type: span.startIdx === 0 ? 'h1' : endBlk.type,
+            html: insertedHtml + afterHtml,
+          }
+        : {
+            id: nextBlockId(),
+            type: span.startIdx === 0 ? 'h1' : 'p',
+            html: insertedHtml,
+          };
+
+    copy.splice(span.startIdx, span.endIdx - span.startIdx + 1, mergedBlock);
+
+    if (copy.length === 0) {
+      copy.push({ id: nextBlockId(), type: 'h1', html: '' });
+      copy.push({ id: nextBlockId(), type: 'p', html: '' });
+    } else if (copy.length === 1 && copy[0].type === 'h1') {
+      copy.push({ id: nextBlockId(), type: 'p', html: '' });
+    }
+
+    closeSlashMenu();
+    commit(copy, true);
+    cleanupUnreferencedImages(removed, copy);
+    focusBlock(Math.min(span.startIdx, copy.length - 1), caretOffset);
+    return true;
+  }
+
+  function splitCrossBlockOnEnter(range: Range): boolean {
+    if (!blocksRootEl || isTrash || blocks.length === 0) return false;
+    const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    if (!span || span.startIdx === span.endIdx) return false;
+
+    const startBlk = blocks[span.startIdx];
+    const endBlk = blocks[span.endIdx];
+    const removed = blocks.slice(span.startIdx, span.endIdx + 1);
+    const copy = [...blocks];
+
+    const beforeHtml =
+      isTextBlock(startBlk) && span.startEl && span.startEl.contains(range.startContainer)
+        ? extractBeforeHtml(span.startEl, range)
+        : '';
+    const afterHtml =
+      isTextBlock(endBlk) && span.endEl && span.endEl.contains(range.endContainer)
+        ? extractAfterHtml(span.endEl, range)
+        : '';
+
+    const firstBlock: TextBlock = isTextBlock(startBlk)
+      ? { ...startBlk, html: beforeHtml }
+      : { id: nextBlockId(), type: span.startIdx === 0 ? 'h1' : 'p', html: beforeHtml };
+    const nextType: TextBlockKind =
+      firstBlock.type === 'todo'
+        ? 'todo'
+        : firstBlock.type === 'bullet'
+          ? 'bullet'
+          : firstBlock.type === 'numbered'
+            ? 'numbered'
+            : 'p';
+    const secondBlock: TextBlock = {
+      id: nextBlockId(),
+      type: nextType,
+      html: afterHtml,
+      ...(nextType === 'todo' ? { checked: false } : {}),
+    };
+
+    copy.splice(span.startIdx, span.endIdx - span.startIdx + 1, firstBlock, secondBlock);
+    closeSlashMenu();
+    commit(copy, true);
+    cleanupUnreferencedImages(removed, copy);
+    focusBlock(span.startIdx + 1, 'start');
+    return true;
+  }
+
+  function syncSingleBlockFromDom(idx: number, blockEl: HTMLElement): void {
+    const blk = blocks[idx];
+    if (!isTextBlock(blk)) return;
+    const clean = sanitizeInlineHtml(blockEl.innerHTML);
+    if (clean === '' && blockEl.innerHTML !== '') {
+      blockEl.innerHTML = '';
+      setCaretInBlock(blocksRootEl, blockEl, 'start');
+    }
+    docBlockSyncedHtml[blk.id] = clean;
+    handleTextChange(idx, clean);
+  }
+
+  function syncSpanBlocksFromDom(startIdx: number, endIdx: number): void {
+    if (blocks.length === 0) return;
+    const lo = Math.max(0, Math.min(startIdx, blocks.length - 1));
+    const hi = Math.max(lo, Math.min(endIdx, blocks.length - 1));
+    let changed = false;
+    const copy = [...blocks];
+    for (let i = lo; i <= hi; i += 1) {
+      const blk = copy[i];
+      if (!isTextBlock(blk)) continue;
+      const el = docBlockEls[blk.id];
+      if (!el) continue;
+      const clean = sanitizeInlineHtml(el.innerHTML);
+      docBlockSyncedHtml[blk.id] = clean;
+      if (clean !== blk.html) {
+        copy[i] = { ...blk, html: clean };
+        changed = true;
+      }
+    }
+    if (changed) {
+      commit(copy, false);
+    }
+  }
+
+  function recoverDocDomDrift(): void {
+    if (!blocksRootEl) return;
+    const nextBlocks: EditorBlock[] = [];
+    for (const child of Array.from(blocksRootEl.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      const id = child.dataset.blockId;
+      const existing = id ? blocks.find((b) => b.id === id) : undefined;
+      if (existing && !isTextBlock(existing)) {
+        nextBlocks.push(existing);
+        continue;
+      }
+      const textHost = child.querySelector<HTMLElement>('[data-doc-block-id]') ?? child;
+      const html = sanitizeInlineHtml(textHost.innerHTML);
+      if (existing && isTextBlock(existing)) {
+        nextBlocks.push({ ...existing, html });
+      } else {
+        nextBlocks.push({
+          id: nextBlockId(),
+          type: nextBlocks.length === 0 ? 'h1' : 'p',
+          html,
+        });
+      }
+    }
+
+    if (nextBlocks.length === 0) {
+      nextBlocks.push({ id: nextBlockId(), type: 'h1', html: '' });
+      nextBlocks.push({ id: nextBlockId(), type: 'p', html: '' });
+    }
+    docMountKey += 1;
+    commit(nextBlocks, true);
+    focusBlock(Math.min(activeBlockIdx, nextBlocks.length - 1), 'end');
+  }
+
+  function handleDocCompositionStart(e: CompositionEvent): void {
+    if (isEventInIsolatedDocBlock(e.target)) return;
+    docComposing = true;
+  }
+
+  function handleDocCompositionEnd(e: CompositionEvent): void {
+    if (isEventInIsolatedDocBlock(e.target)) return;
+    docComposing = false;
+    docCompEndAt = e.timeStamp;
+    handleDocInput(e);
+  }
+
+  function handleDocBeforeInput(e: InputEvent): void {
+    if (isTrash || !blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+    const type = e.inputType;
+
+    if (type === 'historyUndo') {
+      e.preventDefault();
+      undo();
+      return;
+    }
+    if (type === 'historyRedo') {
+      e.preventDefault();
+      redo();
+      return;
+    }
+
+    if (docComposing || e.isComposing) return;
+
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    if (!span) return;
+
+    const isCrossBlock = span.startIdx !== span.endIdx;
+
+    if (type === 'insertParagraph' || type === 'insertLineBreak') {
+      e.preventDefault();
+      if (isCrossBlock) {
+        splitCrossBlockOnEnter(range);
+      } else if (span.startEl) {
+        const [beforeHtml, afterHtml] = splitBlockHtmlAtRange(span.startEl, range);
+        handleBlockEnter(span.startIdx, beforeHtml, afterHtml);
+      }
+      return;
+    }
+
+    if (
+      isCrossBlock &&
+      (type === 'deleteContentBackward' ||
+        type === 'deleteContentForward' ||
+        type === 'deleteByCut' ||
+        type === 'deleteByDrag' ||
+        type === 'deleteWordBackward' ||
+        type === 'deleteWordForward' ||
+        type === 'deleteSoftLineBackward' ||
+        type === 'deleteHardLineBackward' ||
+        type === 'deleteContent')
+    ) {
+      e.preventDefault();
+      deleteCrossBlockRange(range);
+      return;
+    }
+
+    if (isCrossBlock && (type === 'insertText' || type === 'insertReplacementText')) {
+      e.preventDefault();
+      deleteCrossBlockRange(range, e.data ?? '');
+      return;
+    }
+
+    if (!isCrossBlock && range.collapsed && span.startEl) {
+      if (type === 'deleteContentBackward' && isCaretAtBlockStart(span.startEl)) {
+        e.preventDefault();
+        handleBackspaceAtStart(span.startIdx);
         return;
       }
+      if (type === 'deleteContentForward' && isCaretAtBlockEnd(span.startEl)) {
+        e.preventDefault();
+        handleDeleteAtEnd(span.startIdx);
+      }
+    }
+  }
 
-      // 拖拽靠近滚动区顶部或底部边缘时自动滚动，方便长文档鼠标拖选全文
-      if (scrollerEl) {
-        const sr = scrollerEl.getBoundingClientRect();
-        if (moveEvent.clientY < sr.top + 36) {
-          scrollerEl.scrollTop -= 16;
-        } else if (moveEvent.clientY > sr.bottom - 36) {
-          scrollerEl.scrollTop += 16;
+  function handleDocInput(e: Event): void {
+    if (isTrash || !blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+    if (docComposing) return;
+
+    if (blocksRootEl.children.length !== blocks.length) {
+      recoverDocDomDrift();
+      return;
+    }
+
+    const sel = window.getSelection();
+    const blockEl =
+      findDocBlockEl(blocksRootEl, sel?.anchorNode ?? null) ??
+      (blocks[activeBlockIdx] ? docBlockEls[blocks[activeBlockIdx].id] ?? null : null);
+
+    if (!blockEl) {
+      if (sel?.anchorNode && blocksRootEl.contains(sel.anchorNode)) {
+        recoverDocDomDrift();
+      }
+      return;
+    }
+
+    const idx = getDocBlockIdx(blockEl);
+    const blk = blocks[idx];
+    if (idx < 0 || !isTextBlock(blk)) return;
+    activeBlockIdx = idx;
+
+    tryConvertBacktickInlineCode(blockEl);
+
+    const shortcut = detectMarkdownShortcut(blockEl, idx > 0);
+    if (shortcut) {
+      if (shortcut.codeLang !== undefined) {
+        closeSlashMenu();
+        insertCodeBlockAt(idx, shortcut.codeLang, '', true);
+        return;
+      }
+      if (shortcut.kind) {
+        closeSlashMenu();
+        handleTransform(idx, shortcut.kind, shortcut.restHtml);
+        return;
+      }
+    }
+
+    syncSingleBlockFromDom(idx, blockEl);
+
+    const slash = detectSlashTrigger(blockEl);
+    if (slash) {
+      docSlashSpan = { blockId: blk.id, endOffset: slash.endOffset, length: slash.length };
+      handleSlashChange(idx, { query: slash.query, rect: slash.rect });
+    } else {
+      if (docSlashSpan?.blockId === blk.id) docSlashSpan = null;
+      handleSlashChange(idx, null);
+    }
+  }
+
+  function handleDocKeyDown(e: KeyboardEvent): void {
+    if (isTrash || !blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+
+    const sel = window.getSelection();
+    const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    const span = range ? getRangeDocSpan(blocksRootEl, range, blocks.length) : null;
+    const curIdx = span ? span.startIdx : activeBlockIdx;
+
+    if (slashOpen && slashBlockIdx === curIdx && !e.isComposing) {
+      if (handleSlashKeyDown(curIdx, e)) {
+        e.preventDefault();
+        return;
+      }
+    }
+
+    const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
+    const key = e.key.toLowerCase();
+    if (mod) {
+      if (key === 'b') {
+        e.preventDefault();
+        applyInlineStyle('bold');
+        return;
+      }
+      if (key === 'i') {
+        e.preventDefault();
+        applyInlineStyle('italic');
+        return;
+      }
+      if (key === 'u') {
+        e.preventDefault();
+        applyInlineStyle('underline');
+        return;
+      }
+      if (key === 'e') {
+        e.preventDefault();
+        applyInlineStyle('code');
+        return;
+      }
+      if (e.shiftKey && key === 'x') {
+        e.preventDefault();
+        applyInlineStyle('strikeThrough');
+        return;
+      }
+    }
+
+    if (!range || !span) return;
+    const isCrossBlock = span.startIdx !== span.endIdx;
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (isImeConfirmEvent(e, docCompEndAt)) return;
+      e.preventDefault();
+      if (isCrossBlock) {
+        splitCrossBlockOnEnter(range);
+      } else if (span.startEl) {
+        const [beforeHtml, afterHtml] = splitBlockHtmlAtRange(span.startEl, range);
+        handleBlockEnter(span.startIdx, beforeHtml, afterHtml);
+      }
+      return;
+    }
+
+    if (e.key === 'Backspace' && !e.isComposing) {
+      if (isCrossBlock) {
+        e.preventDefault();
+        deleteCrossBlockRange(range);
+        return;
+      }
+      if (range.collapsed && span.startEl && isCaretAtBlockStart(span.startEl)) {
+        e.preventDefault();
+        handleBackspaceAtStart(span.startIdx);
+      }
+      return;
+    }
+
+    if (e.key === 'Delete' && !e.isComposing) {
+      if (isCrossBlock) {
+        e.preventDefault();
+        deleteCrossBlockRange(range);
+        return;
+      }
+      if (range.collapsed && span.startEl && isCaretAtBlockEnd(span.startEl)) {
+        e.preventDefault();
+        handleDeleteAtEnd(span.startIdx);
+      }
+      return;
+    }
+
+    // 上/下键进入相邻代码块（文本块之间由原生 contenteditable 自由移动与选区）
+    if (e.key === 'ArrowUp' && !e.shiftKey && range.collapsed && span.startEl && isCaretAtBlockStart(span.startEl)) {
+      if (blocks[span.startIdx - 1]?.type === 'code') {
+        e.preventDefault();
+        focusBlock(span.startIdx - 1, 'end');
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown' && !e.shiftKey && range.collapsed && span.startEl && isCaretAtBlockEnd(span.startEl)) {
+      if (blocks[span.startIdx + 1]?.type === 'code') {
+        e.preventDefault();
+        focusBlock(span.startIdx + 1, 'start');
+      }
+    }
+  }
+
+  function handleDocCopy(e: ClipboardEvent): void {
+    if (!blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    if (!span || span.startIdx === span.endIdx) return;
+
+    const text = extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks);
+    e.preventDefault();
+    e.clipboardData?.setData('text/plain', text);
+  }
+
+  function handleDocCut(e: ClipboardEvent): void {
+    if (!blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    if (!span || span.startIdx === span.endIdx) return;
+
+    const text = extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks);
+    e.preventDefault();
+    e.clipboardData?.setData('text/plain', text);
+    if (!isTrash) {
+      deleteCrossBlockRange(range);
+    }
+  }
+
+  function handleDocPaste(e: ClipboardEvent): void {
+    if (isTrash || !blocksRootEl || isEventInIsolatedDocBlock(e.target)) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+
+    const sel = window.getSelection();
+    const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    const span = range ? getRangeDocSpan(blocksRootEl, range, blocks.length) : null;
+
+    // 1. 优先支持剪贴板粘贴图片
+    for (const item of Array.from(dt.items)) {
+      if (item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          if (range && span && span.startIdx !== span.endIdx) {
+            deleteCrossBlockRange(range);
+          }
+          void insertImageFile(file);
+          return;
         }
       }
+    }
 
-      const hoverIdx = findBlockIdxAtY(moveEvent.clientY);
-      const crossedBlocks = hoverIdx !== dragOriginIdx;
-      const draggedFromWhitespace =
-        !dragStartedInsideBlock && Math.abs(moveEvent.clientY - dragOriginY) > 8;
+    const plain = dt.getData('text/plain');
+    const lines = plain.replace(/\r\n/g, '\n').split('\n');
 
-      if (!isDragSelecting && (crossedBlocks || draggedFromWhitespace)) {
-        isDragSelecting = true;
-        closeSlashMenu();
-        closeToolbarTablePicker();
-        closeFolderMenu();
-        closeMoreMenu();
+    // 2. 跨块选区粘贴
+    if (range && span && span.startIdx !== span.endIdx) {
+      e.preventDefault();
+      if (lines.length <= 1) {
+        deleteCrossBlockRange(range, plain);
+        return;
       }
+      const startBlk = blocks[span.startIdx];
+      const endBlk = blocks[span.endIdx];
+      const removed = blocks.slice(span.startIdx, span.endIdx + 1);
+      const beforeHtml =
+        isTextBlock(startBlk) && span.startEl && span.startEl.contains(range.startContainer)
+          ? extractBeforeHtml(span.startEl, range)
+          : '';
+      const afterHtml =
+        isTextBlock(endBlk) && span.endEl && span.endEl.contains(range.endContainer)
+          ? extractAfterHtml(span.endEl, range)
+          : '';
 
-      if (isDragSelecting) {
-        window.getSelection()?.removeAllRanges();
-        const start = Math.min(dragOriginIdx, hoverIdx);
-        const end = Math.max(dragOriginIdx, hoverIdx);
-        selectedRange = { start, end };
+      const baseBlk: TextBlock = isTextBlock(startBlk)
+        ? { ...startBlk, html: '' }
+        : { id: nextBlockId(), type: span.startIdx === 0 ? 'h1' : 'p', html: '' };
+      const copy = [...blocks];
+      copy.splice(span.startIdx, span.endIdx - span.startIdx + 1, baseBlk);
+      blocks = copy;
+      cleanupUnreferencedImages(removed, copy);
+      handlePasteMultiline(span.startIdx, beforeHtml, afterHtml, lines);
+      return;
+    }
+
+    // 3. 单块粘贴
+    if (range && span && span.startEl) {
+      e.preventDefault();
+      if (lines.length > 1) {
+        const [beforeHtml, afterHtml] = splitBlockHtmlAtRange(span.startEl, range);
+        handlePasteMultiline(span.startIdx, beforeHtml, afterHtml, lines);
+        return;
       }
-    };
+      const htmlData = dt.getData('text/html');
+      const insertHtml = htmlData ? sanitizeInlineHtml(htmlData) : escapeHtml(plain);
+      document.execCommand('insertHTML', false, insertHtml);
+      syncSingleBlockFromDom(span.startIdx, span.startEl);
+    }
+  }
 
-    const finishDrag = () => {
-      if (!dragPointerActive) return;
-      dragPointerActive = false;
-      window.removeEventListener('pointermove', onWindowMove);
-      window.removeEventListener('pointerup', finishDrag);
-      window.removeEventListener('pointercancel', finishDrag);
-
-      if (isDragSelecting) {
-        isDragSelecting = false;
-        suppressNextClick = true;
-        setTimeout(() => {
-          suppressNextClick = false;
-        }, 0);
-        editorSectionEl?.focus({ preventScroll: true });
+  function handleDocClick(e: MouseEvent): void {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (e.metaKey || e.ctrlKey) {
+      const anchor = target.closest('a');
+      if (anchor?.href) {
+        e.preventDefault();
+        window.open(anchor.href, '_blank', 'noopener,noreferrer');
+        return;
       }
-    };
-
-    window.addEventListener('pointermove', onWindowMove);
-    window.addEventListener('pointerup', finishDrag);
-    window.addEventListener('pointercancel', finishDrag);
+    }
+    if (blocksRootEl) {
+      const blkEl = findDocBlockEl(blocksRootEl, target);
+      const idx = getDocBlockIdx(blkEl);
+      if (idx >= 0) {
+        selectedRange = null;
+        activeBlockIdx = idx;
+      }
+    }
   }
 
   function commit(nextBlocks: EditorBlock[], bumpRev = false, forceHistory = bumpRev): void {
@@ -1227,7 +1981,7 @@
   }
 
   function focusEndOrAppendParagraph(): void {
-    if (isTrash || !note || suppressNextClick) return;
+    if (isTrash || !note) return;
     selectedRange = null;
     const lastIdx = blocks.length - 1;
     const last = blocks[lastIdx];
@@ -1329,7 +2083,7 @@
     }
   }
 
-  function focusBlock(index: number, pos: 'start' | 'end' = 'end'): void {
+  function focusBlock(index: number, pos: 'start' | 'end' | number = 'end'): void {
     const target = blocks[index];
     if (!target) return;
     activeBlockIdx = index;
@@ -1338,11 +2092,16 @@
         const ta = codeRefs[target.id];
         if (ta) {
           ta.focus();
-          const offset = pos === 'start' ? 0 : ta.value.length;
+          const offset = typeof pos === 'number' ? Math.max(0, Math.min(pos, ta.value.length)) : pos === 'start' ? 0 : ta.value.length;
           ta.setSelectionRange(offset, offset);
         }
+      } else if (isTextBlock(target)) {
+        const el = docBlockEls[target.id];
+        if (el) {
+          setCaretInBlock(blocksRootEl, el, pos);
+        }
       } else {
-        blockRefs[target.id]?.focus(pos);
+        blockRefs[target.id]?.focus(typeof pos === 'number' ? 'end' : pos);
       }
     });
   }
@@ -1430,11 +2189,35 @@
       return;
     }
 
-    // 合并至上一文本块末尾
+    // 合并至上一文本块末尾，并将光标精准留在拼接处
+    const joinOffset = stripHtmlToText(prev.html).length;
     copy[idx - 1] = { ...prev, html: prev.html + blk.html };
     copy.splice(idx, 1);
     commit(copy, true);
-    focusBlock(idx - 1, 'end');
+    focusBlock(idx - 1, joinOffset);
+  }
+
+  function handleDeleteAtEnd(idx: number): void {
+    if (idx >= blocks.length - 1) return;
+    const blk = blocks[idx];
+    const next = blocks[idx + 1];
+    if (!isTextBlock(blk)) return;
+    const copy = [...blocks];
+
+    if (isTextBlock(next)) {
+      const joinOffset = stripHtmlToText(blk.html).length;
+      copy[idx] = { ...blk, html: blk.html + next.html };
+      copy.splice(idx + 1, 1);
+      commit(copy, true);
+      focusBlock(idx, joinOffset);
+      return;
+    }
+
+    if (stripHtmlToText(blk.html).trim() === '' && idx > 0) {
+      copy.splice(idx, 1);
+      commit(copy, true);
+      focusBlock(Math.min(idx, copy.length - 1), 'start');
+    }
   }
 
   function handleNavigate(idx: number, dir: 'up' | 'down'): void {
@@ -1699,7 +2482,14 @@
       sel.anchorNode?.nodeType === Node.ELEMENT_NODE
         ? (sel.anchorNode as HTMLElement)
         : sel.anchorNode?.parentElement;
-    const editableRoot = anchorEl?.closest<HTMLElement>('.rich-editable');
+    const docBlkEl = findDocBlockEl(blocksRootEl, sel.anchorNode);
+    if (docBlkEl) {
+      const nextIdx = getDocBlockIdx(docBlkEl);
+      if (nextIdx >= 0 && nextIdx !== activeBlockIdx) {
+        activeBlockIdx = nextIdx;
+      }
+    }
+    const editableRoot = docBlkEl ?? anchorEl?.closest<HTMLElement>('.rich-editable');
     if (!editableRoot || !blocksRootEl.contains(editableRoot)) {
       reset();
       return;
@@ -1758,19 +2548,22 @@
   });
 
   function applyInlineStyle(cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough' | 'code'): void {
-    if (isTrash) return;
+    if (isTrash || !blocksRootEl) return;
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return;
 
+    const range = sel.getRangeAt(0);
     const anchorEl =
       sel.anchorNode?.nodeType === Node.ELEMENT_NODE
         ? (sel.anchorNode as HTMLElement)
         : sel.anchorNode?.parentElement;
-    const editableRoot = anchorEl?.closest<HTMLElement>('.rich-editable');
+    const docSpan = getRangeDocSpan(blocksRootEl, range, blocks.length);
+    const tableCellEditable = !docSpan ? anchorEl?.closest<HTMLElement>('.rich-editable') : null;
+    const editableRoot = docSpan?.startEl ?? tableCellEditable;
     if (!editableRoot) return;
 
     if (cmd === 'code') {
-      const range = sel.getRangeAt(0);
+      if (docSpan && docSpan.startIdx !== docSpan.endIdx) return;
       const ancestorCode =
         range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
           ? (range.commonAncestorContainer as HTMLElement).closest('code')
@@ -1799,7 +2592,12 @@
     } else {
       document.execCommand(cmd);
     }
-    editableRoot.dispatchEvent(new Event('input', { bubbles: true }));
+
+    if (docSpan) {
+      syncSpanBlocksFromDom(docSpan.startIdx, docSpan.endIdx);
+    } else if (tableCellEditable) {
+      tableCellEditable.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     syncInlineFormatState();
     requestAnimationFrame(() => syncInlineFormatState());
   }
@@ -1877,6 +2675,7 @@
     slashBlockIdx = -1;
     slashQuery = '';
     slashActiveIndex = 0;
+    docSlashSpan = null;
   }
 
   function openSlashTablePicker(): void {
@@ -1984,6 +2783,18 @@
     return false;
   }
 
+  function consumeActiveSlashToken(blk: TextBlock): string {
+    const el = docBlockEls[blk.id];
+    if (el && docSlashSpan && docSlashSpan.blockId === blk.id) {
+      const cleaned = consumeSlashTokenInBlock(el, docSlashSpan);
+      docBlockSyncedHtml[blk.id] = cleaned;
+      docSlashSpan = null;
+      return cleaned.trimEnd();
+    }
+    docSlashSpan = null;
+    return (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
+  }
+
   function handleSelectSlashCommand(item: SlashCommandItem): void {
     if (isTrash || !note) {
       closeSlashMenu();
@@ -2006,7 +2817,7 @@
       return;
     }
 
-    const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
+    const cleanedHtml = consumeActiveSlashToken(blk);
     closeSlashMenu();
     slashUsage = recordSlashUsage(item.id, slashUsage);
 
@@ -2053,7 +2864,7 @@
       return;
     }
 
-    const cleanedHtml = (blockRefs[blk.id]?.consumeSlashToken?.() ?? blk.html).trimEnd();
+    const cleanedHtml = consumeActiveSlashToken(blk);
     const isRemainingEmpty = stripHtmlToText(cleanedHtml).trim() === '';
     closeSlashMenu();
     slashUsage = recordSlashUsage('table', slashUsage);
@@ -2293,9 +3104,14 @@
     return count;
   }
 
-  function formatFullDate(ts: number): string {
+  function formatMetaDate(ts: number): string {
     const d = new Date(ts);
-    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${d.toTimeString().slice(0, 5)}`;
+    const now = new Date();
+    const hhmm = d.toTimeString().slice(0, 5);
+    if (d.getFullYear() === now.getFullYear()) {
+      return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+    }
+    return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
   }
 
   function blockClassName(type: TextBlockKind): string {
@@ -2382,129 +3198,15 @@
     <div class="flex items-center gap-1.5 min-[560px]:gap-2 min-w-0">
       <button
         type="button"
-        class="min-[560px]:hidden touch-btn -ml-1 pl-1 pr-2 inline-flex items-center gap-0.5 rounded-lg text-[15px] font-medium"
+        class="min-[560px]:hidden touch-btn -ml-1.5 inline-flex items-center justify-center rounded-lg"
         style="color: var(--m-accent);"
+        aria-label="返回"
         onclick={onBackMobile}
       >
-        <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="15 18 9 12 15 6" />
         </svg>
-        <span>返回</span>
       </button>
-
-      {#if note}
-        <!-- Downward Folder Picker Dropdown (Popover API + CSS Anchor Positioning per Modern Web Guidance) -->
-        <button
-          bind:this={folderBtnEl}
-          type="button"
-          disabled={isTrash}
-          data-keep-draft="true"
-          aria-label="选择文件夹"
-          aria-expanded={folderMenuOpen}
-          class="folder-picker-anchor inline-flex items-center gap-1.5 text-[13px] px-2.5 py-2 min-[560px]:py-1.5 rounded-lg min-[560px]:rounded-md outline-none max-w-[148px] min-[560px]:max-w-[176px] transition-opacity hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
-          style="background: {folderMenuOpen ? 'var(--m-active)' : 'var(--m-hover)'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
-          onclick={toggleFolderMenu}
-        >
-          {#if currentFolder}
-            <svg
-              aria-hidden="true"
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill={currentFolder.color ? 'currentColor' : 'none'}
-              fill-opacity={currentFolder.color ? '0.2' : '0'}
-              stroke="currentColor"
-              stroke-width="2"
-              class="shrink-0"
-              style="color: {currentFolder.color ?? 'currentColor'};"
-            >
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-            </svg>
-          {/if}
-          <span class="truncate">{currentFolderLabel}</span>
-          {#if !isTrash}
-            <svg
-              aria-hidden="true"
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              class="shrink-0 transition-transform duration-150 {folderMenuOpen ? 'rotate-180' : ''}"
-            >
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          {/if}
-        </button>
-
-        <div
-          bind:this={folderPopoverEl}
-          data-keep-draft="true"
-          popover="manual"
-          class="folder-picker-popover rounded-xl border shadow-xl overflow-hidden"
-          class:folder-picker-popover-open={folderMenuOpen}
-          style="
-            --folder-fb-left: {folderFbLeft}px;
-            --folder-fb-top: {folderFbTop}px;
-            background: var(--m-card);
-            border-color: var(--m-border);
-          "
-        >
-          <div class="w-48 max-h-64 overflow-y-auto thin-scroll p-1.5 space-y-0.5 text-sm">
-            <button
-              type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
-              style="background: {!note.folder_id ? 'var(--m-active)' : 'transparent'}; color: {!note.folder_id ? 'var(--m-fg)' : 'var(--m-muted)'};"
-              onclick={() => {
-                closeFolderMenu();
-                onMoveFolder(note.id, null);
-              }}
-            >
-              <span class="truncate">未分类</span>
-              {#if !note.folder_id}
-                <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              {/if}
-            </button>
-            {#each folders as f (f.id)}
-              <button
-                type="button"
-                class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
-                style="background: {note.folder_id === f.id ? 'var(--m-active)' : 'transparent'}; color: {note.folder_id === f.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
-                onclick={() => {
-                  closeFolderMenu();
-                  onMoveFolder(note.id, f.id);
-                }}
-              >
-                <span class="flex items-center gap-2 min-w-0">
-                  <svg
-                    aria-hidden="true"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill={f.color ? 'currentColor' : 'none'}
-                    fill-opacity={f.color ? '0.2' : '0'}
-                    stroke="currentColor"
-                    stroke-width="2"
-                    class="shrink-0"
-                    style="color: {f.color ?? 'currentColor'};"
-                  >
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
-                  <span class="truncate">{f.name}</span>
-                </span>
-                {#if note.folder_id === f.id}
-                  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
-                    <polyline points="20 6 9 17 4 12" />
-                  </svg>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        </div>
-      {/if}
     </div>
 
     {#if note && !isTrash}
@@ -2602,7 +3304,21 @@
 
         <span class="hidden min-[560px]:inline-block w-px h-4 mx-1" style="background: var(--m-border);"></span>
 
-        <!-- More Actions Button (•••): Pin / Export / Delete -->
+        <!-- Mobile In-Note Find Button (to the left of vertical three-dot menu) -->
+        <button
+          type="button"
+          class="min-[560px]:hidden touch-btn inline-flex items-center justify-center rounded-lg transition-colors"
+          style="background: {findOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {findOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
+          aria-label="文内查找"
+          onclick={openFind}
+        >
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7.5" />
+            <line x1="20.5" y1="20.5" x2="16.3" y2="16.3" />
+          </svg>
+        </button>
+
+        <!-- More Actions Button (⋮): Copy Full Text / Pin / Export / Delete -->
         <button
           bind:this={moreBtnEl}
           type="button"
@@ -2613,10 +3329,15 @@
           aria-expanded={moreMenuOpen}
           onclick={toggleMoreMenu}
         >
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-            <circle cx="5" cy="12" r="1.8" />
-            <circle cx="12" cy="12" r="1.8" />
-            <circle cx="19" cy="12" r="1.8" />
+          <svg
+            aria-hidden="true"
+            class="w-[22px] h-[22px] min-[560px]:w-[18px] min-[560px]:h-[18px]"
+            viewBox="0 0 24 24"
+            fill="currentColor"
+          >
+            <circle cx="12" cy="5" r="2" />
+            <circle cx="12" cy="12" r="2" />
+            <circle cx="12" cy="19" r="2" />
           </svg>
         </button>
 
@@ -2636,18 +3357,20 @@
           <div class="w-48 p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
-              class="min-[560px]:hidden w-full px-2.5 py-2.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
               style="color: var(--m-fg);"
-              onclick={() => {
+              onclick={async () => {
                 closeMoreMenu();
-                openFind();
+                const fullText = blocksToMarkdown(blocks);
+                const ok = await writeClipboardText(fullText);
+                onNotify(ok ? '已复制全文' : '复制全文失败，请重试');
               }}
             >
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                <circle cx="11" cy="11" r="8" />
-                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
               </svg>
-              <span>文内查找</span>
+              <span>复制全文</span>
             </button>
 
             <button
@@ -2985,14 +3708,17 @@
   <div
     bind:this={scrollerEl}
     class="editor-scroller flex-1 overflow-y-auto thin-scroll px-4 min-[560px]:px-5 sm:px-9 py-4 min-[560px]:py-6"
-    onpointerdown={handleScrollerPointerDown}
+    onpointerdown={() => {
+      cancelSmoothScroll();
+    }}
     onscroll={() => {
+      updateEditorScrollState();
       if (slashOpen) closeSlashMenu();
+      if (folderMenuOpen) closeFolderMenu();
       if (editorContext) closeEditorContextMenu();
     }}
     onclick={(e) => {
       if (moreMenuOpen) closeMoreMenu();
-      if (suppressNextClick) return;
       if (e.target === e.currentTarget) {
         focusEndOrAppendParagraph();
       }
@@ -3056,23 +3782,153 @@
       {/if}
     {:else}
       <div class="w-full">
-        <!-- Apple Notes Date & Word Count Meta -->
-        <div class="text-[13px] mb-4 flex items-center justify-between" style="color: var(--m-muted);">
-          <span>{isTrash ? '已删除 · ' : ''}{formatFullDate(note.updated_at)}</span>
-          <span class="tabular-nums opacity-80">{meta?.charCount ?? 0} 字</span>
+        <!-- Apple Notes Date, Inline Folder Picker & Word Count Meta -->
+        <div class="text-[13px] mb-4 flex items-center justify-between gap-2" style="color: var(--m-muted);">
+          <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+            <span class="shrink-0">{isTrash ? '已删除 · ' : ''}{formatMetaDate(note.updated_at)}</span>
+            <span aria-hidden="true" class="opacity-50 shrink-0">·</span>
+            <button
+              bind:this={folderBtnEl}
+              type="button"
+              disabled={isTrash}
+              data-keep-draft="true"
+              aria-label="选择文件夹"
+              aria-expanded={folderMenuOpen}
+              class="folder-picker-anchor inline-flex items-center gap-1 text-[13px] px-1.5 py-0.5 -mx-1 rounded-md outline-none max-w-[160px] min-[560px]:max-w-[200px] transition-colors hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
+              style="background: {folderMenuOpen ? 'var(--m-active)' : 'transparent'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
+              onclick={toggleFolderMenu}
+            >
+              <svg
+                aria-hidden="true"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill={currentFolder?.color ? 'currentColor' : 'none'}
+                fill-opacity={currentFolder?.color ? '0.2' : '0'}
+                stroke="currentColor"
+                stroke-width="1.8"
+                class="shrink-0"
+                style="color: {currentFolder?.color ?? 'currentColor'};"
+              >
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span class="truncate">{currentFolderLabel}</span>
+              {#if !isTrash}
+                <svg
+                  aria-hidden="true"
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.1"
+                  class="shrink-0 opacity-75 transition-transform duration-150 {folderMenuOpen ? 'rotate-180' : ''}"
+                >
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              {/if}
+            </button>
+
+            <div
+              bind:this={folderPopoverEl}
+              data-keep-draft="true"
+              popover="manual"
+              class="folder-picker-popover rounded-xl border shadow-xl overflow-hidden"
+              class:folder-picker-popover-open={folderMenuOpen}
+              style="
+                --folder-fb-left: {folderFbLeft}px;
+                --folder-fb-top: {folderFbTop}px;
+                background: var(--m-card);
+                border-color: var(--m-border);
+              "
+            >
+              <div class="w-48 max-h-64 overflow-y-auto thin-scroll p-1.5 space-y-0.5 text-sm">
+                <button
+                  type="button"
+                  class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+                  style="background: {!note.folder_id ? 'var(--m-active)' : 'transparent'}; color: {!note.folder_id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+                  onclick={() => {
+                    closeFolderMenu();
+                    onMoveFolder(note.id, null);
+                  }}
+                >
+                  <span class="truncate">未分类</span>
+                  {#if !note.folder_id}
+                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  {/if}
+                </button>
+                {#each folders as f (f.id)}
+                  <button
+                    type="button"
+                    class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+                    style="background: {note.folder_id === f.id ? 'var(--m-active)' : 'transparent'}; color: {note.folder_id === f.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
+                    onclick={() => {
+                      closeFolderMenu();
+                      onMoveFolder(note.id, f.id);
+                    }}
+                  >
+                    <span class="flex items-center gap-2 min-w-0">
+                      <svg
+                        aria-hidden="true"
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill={f.color ? 'currentColor' : 'none'}
+                        fill-opacity={f.color ? '0.2' : '0'}
+                        stroke="currentColor"
+                        stroke-width="2"
+                        class="shrink-0"
+                        style="color: {f.color ?? 'currentColor'};"
+                      >
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                      </svg>
+                      <span class="truncate">{f.name}</span>
+                    </span>
+                    {#if note.folder_id === f.id}
+                      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" class="shrink-0" style="color: var(--m-accent);">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </div>
+          <span class="tabular-nums opacity-80 shrink-0">{meta?.charCount ?? 0} 字</span>
         </div>
 
-        <!-- Structured Rich Blocks -->
-        <div
-          bind:this={blocksRootEl}
-          class="space-y-1.5"
-          class:select-none={isDragSelecting}
-        >
-          {#each blocks as block, idx (block.id)}
-            <div
-              data-block-idx={idx}
-              class:block-item-selected={isBlockSelected(idx)}
-            >
+        <!-- Unified contenteditable="true" Document Container (Cross-line Character-level Selection) -->
+        {#key docMountKey}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <div
+            bind:this={blocksRootEl}
+            contenteditable={!isTrash}
+            role="textbox"
+            tabindex={isTrash ? -1 : 0}
+            aria-multiline="true"
+            aria-label="备忘录正文"
+            spellcheck="false"
+            class="editor-doc-root space-y-1.5 outline-none"
+            oncompositionstart={handleDocCompositionStart}
+            oncompositionend={handleDocCompositionEnd}
+            onbeforeinput={handleDocBeforeInput}
+            oninput={handleDocInput}
+            onkeydown={handleDocKeyDown}
+            oncopy={handleDocCopy}
+            oncut={handleDocCut}
+            onpaste={handleDocPaste}
+            onclick={handleDocClick}
+          >
+            {#each blocks as block, idx (block.id)}
+              <div
+                data-block-idx={idx}
+                data-block-id={block.id}
+                contenteditable={block.type === 'table' || block.type === 'code' || block.type === 'image' ? 'false' : undefined}
+                class:doc-isolated-block={block.type === 'table' || block.type === 'code' || block.type === 'image'}
+                class:block-item-selected={isBlockSelected(idx)}
+              >
             {#if block.type === 'table'}
               <!-- Interactive Plain Grid Table Block (No Header Styling, Visible Column Lines) -->
               <div
@@ -3274,7 +4130,24 @@
                         alt={block.alt || '备忘录图片'}
                         class="block w-full h-auto max-h-[460px] object-contain"
                         loading="lazy"
+                        onerror={() => {
+                          if (block.src.startsWith('attachment://')) {
+                            const nextResolved = { ...resolvedImages };
+                            delete nextResolved[block.src];
+                            resolvedImages = nextResolved;
+                            failedImages = { ...failedImages, [block.src]: true };
+                          }
+                        }}
                       />
+                    </button>
+                  {:else if failedImages[block.src]}
+                    <button
+                      type="button"
+                      class="w-full py-10 px-4 text-center text-sm flex flex-col items-center justify-center gap-1.5 transition-opacity hover:opacity-80"
+                      style="color: var(--m-muted);"
+                      onclick={() => hydrateImages([block], true)}
+                    >
+                      <span>图片加载失败，点击重试</span>
                     </button>
                   {:else}
                     <div class="py-10 text-center text-sm" style="color: var(--m-muted);">正在加载本地图片...</div>
@@ -3306,9 +4179,10 @@
               <div class="flex items-start gap-2.5 py-0.5">
                 <button
                   type="button"
+                  contenteditable="false"
                   disabled={isTrash}
                   aria-label={block.checked ? '取消完成' : '标记完成'}
-                  class="check-circle {block.checked ? 'checked' : ''}"
+                  class="check-circle select-none {block.checked ? 'checked' : ''}"
                   onclick={() => toggleTodoChecked(idx)}
                 >
                   {#if block.checked}
@@ -3318,114 +4192,56 @@
                   {/if}
                 </button>
                 <div class="flex-1 min-w-0">
-                  <RichBlock
-                    bind:this={blockRefs[block.id]}
-                    html={block.html}
-                    revision={domRevision}
-                    disabled={isTrash}
-                    placeholder={blockPlaceholder(idx, block.type)}
-                    className="block-body {block.checked ? 'todo-done' : ''}"
-                    allowSlashMenu={!isTrash}
-                    onFocus={() => {
-                      selectedRange = null;
-                      activeBlockIdx = idx;
-                    }}
-                    onChange={(h) => handleTextChange(idx, h)}
-                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
-                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
-                    onNavigate={(d) => handleNavigate(idx, d)}
-                    onPasteImage={(f) => void insertImageFile(f)}
-                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
-                    onSlashChange={(p) => handleSlashChange(idx, p)}
-                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
-                  />
+                  <div
+                    data-doc-block-id={block.id}
+                    data-doc-block-idx={idx}
+                    data-placeholder={blockPlaceholder(idx, block.type)}
+                    class="rich-editable doc-block-text block-body {block.checked ? 'todo-done' : ''}"
+                    use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
+                  ></div>
                 </div>
               </div>
             {:else if block.type === 'bullet'}
               <div class="flex items-start gap-2.5 py-0.5 pl-1">
-                <span class="mt-2.5 w-2 h-2 rounded-full shrink-0" style="background: var(--m-muted);"></span>
+                <span contenteditable="false" class="mt-2.5 w-2 h-2 rounded-full shrink-0 select-none" style="background: var(--m-muted);"></span>
                 <div class="flex-1 min-w-0">
-                  <RichBlock
-                    bind:this={blockRefs[block.id]}
-                    html={block.html}
-                    revision={domRevision}
-                    disabled={isTrash}
-                    placeholder="列表项..."
-                    className="block-body"
-                    allowSlashMenu={!isTrash}
-                    onFocus={() => {
-                      selectedRange = null;
-                      activeBlockIdx = idx;
-                    }}
-                    onChange={(h) => handleTextChange(idx, h)}
-                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
-                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
-                    onNavigate={(d) => handleNavigate(idx, d)}
-                    onPasteImage={(f) => void insertImageFile(f)}
-                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
-                    onSlashChange={(p) => handleSlashChange(idx, p)}
-                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
-                  />
+                  <div
+                    data-doc-block-id={block.id}
+                    data-doc-block-idx={idx}
+                    data-placeholder="列表项..."
+                    class="rich-editable doc-block-text block-body"
+                    use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
+                  ></div>
                 </div>
               </div>
             {:else if block.type === 'numbered'}
               <div class="flex items-start gap-2 py-0.5 pl-1">
-                <span class="text-sm tabular-nums pt-0.5 shrink-0 min-w-[20px]" style="color: var(--m-muted);">
+                <span contenteditable="false" class="text-sm tabular-nums pt-0.5 shrink-0 min-w-[20px] select-none" style="color: var(--m-muted);">
                   {getNumberedOrder(idx)}.
                 </span>
                 <div class="flex-1 min-w-0">
-                  <RichBlock
-                    bind:this={blockRefs[block.id]}
-                    html={block.html}
-                    revision={domRevision}
-                    disabled={isTrash}
-                    placeholder="编号项..."
-                    className="block-body"
-                    allowSlashMenu={!isTrash}
-                    onFocus={() => {
-                      selectedRange = null;
-                      activeBlockIdx = idx;
-                    }}
-                    onChange={(h) => handleTextChange(idx, h)}
-                    onEnter={(b, a) => handleBlockEnter(idx, b, a)}
-                    onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
-                    onNavigate={(d) => handleNavigate(idx, d)}
-                    onPasteImage={(f) => void insertImageFile(f)}
-                    onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
-                    onSlashChange={(p) => handleSlashChange(idx, p)}
-                    onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
-                  />
+                  <div
+                    data-doc-block-id={block.id}
+                    data-doc-block-idx={idx}
+                    data-placeholder="编号项..."
+                    class="rich-editable doc-block-text block-body"
+                    use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
+                  ></div>
                 </div>
               </div>
             {:else}
-              <RichBlock
-                bind:this={blockRefs[block.id]}
-                html={block.html}
-                revision={domRevision}
-                disabled={isTrash}
-                placeholder={blockPlaceholder(idx, block.type)}
-                className={blockClassName(block.type)}
-                allowMarkdownShortcuts={idx > 0}
-                allowSlashMenu={!isTrash}
-                onFocus={() => {
-                  selectedRange = null;
-                  activeBlockIdx = idx;
-                }}
-                onChange={(h) => handleTextChange(idx, h)}
-                onEnter={(b, a) => handleBlockEnter(idx, b, a)}
-                onBackspaceAtStart={() => handleBackspaceAtStart(idx)}
-                onNavigate={(d) => handleNavigate(idx, d)}
-                onTransform={(k, r) => handleTransform(idx, k, r)}
-                onTransformCodeBlock={(lang) => insertCodeBlockAt(idx, lang, '', true)}
-                onPasteImage={(f) => void insertImageFile(f)}
-                onPasteMultiline={(b, a, lines) => handlePasteMultiline(idx, b, a, lines)}
-                onSlashChange={(p) => handleSlashChange(idx, p)}
-                onSlashKeyDown={(e) => handleSlashKeyDown(idx, e)}
-              />
+              <div
+                data-doc-block-id={block.id}
+                data-doc-block-idx={idx}
+                data-placeholder={blockPlaceholder(idx, block.type)}
+                class="rich-editable doc-block-text {blockClassName(block.type)}"
+                use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
+              ></div>
             {/if}
-            </div>
-          {/each}
-        </div>
+              </div>
+            {/each}
+          </div>
+        {/key}
 
         <!-- Clickable bottom whitespace to continue writing (Apple Notes ergonomics) -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -3454,6 +4270,67 @@
       </datalist>
     {/if}
   </div>
+
+  <!-- Desktop Floating Scroll-to-Top / Scroll-to-Bottom Circular Buttons -->
+  {#if note && (canScrollTop || canScrollBottom)}
+    <div
+      data-keep-draft="true"
+      class="hidden min-[560px]:flex flex-col items-center gap-2 absolute bottom-5 right-5 z-20 pointer-events-none"
+    >
+      {#if canScrollTop}
+        <button
+          bind:this={scrollTopBtnEl}
+          type="button"
+          aria-label="滚动到最顶部"
+          class="editor-scroll-fab pointer-events-auto w-9 h-9 rounded-full border flex items-center justify-center"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => smoothScrollEditorTo('top')}
+        >
+          <svg
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <line x1="5" y1="5" x2="19" y2="5" />
+            <polyline points="6 14 12 8 18 14" />
+            <line x1="12" y1="8" x2="12" y2="20" />
+          </svg>
+        </button>
+      {/if}
+      {#if canScrollBottom}
+        <button
+          bind:this={scrollBottomBtnEl}
+          type="button"
+          aria-label="滚动到最底部"
+          class="editor-scroll-fab pointer-events-auto w-9 h-9 rounded-full border flex items-center justify-center"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => smoothScrollEditorTo('bottom')}
+        >
+          <svg
+            aria-hidden="true"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <line x1="12" y1="4" x2="12" y2="16" />
+            <polyline points="6 10 12 16 18 10" />
+            <line x1="5" y1="19" x2="19" y2="19" />
+          </svg>
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   <!-- Mobile Bottom Thumb-Zone Dock: Format Sheet + Table Preset Sheet + Quick Accessory Bar -->
   {#if note && !isTrash}

@@ -27,6 +27,15 @@ struct SyncRuntime {
     last_error: Option<String>,
 }
 
+#[derive(Debug)]
+struct DownloadedAttachment {
+    bytes: Vec<u8>,
+    mime_type: Option<String>,
+    note_id: Option<String>,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
 /// 客户端后台云端同步引擎（Local-First：所有写操作先落本地 SQLite，后台异步 Push/Pull + WS 实时推送）
 #[derive(Clone)]
 pub struct SyncEngine {
@@ -126,6 +135,7 @@ impl SyncEngine {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(900)).await;
             let mut backoff_secs = 1u64;
+            let mut has_connected_once = false;
 
             loop {
                 let cfg = match ws_engine.read_config() {
@@ -165,7 +175,8 @@ impl SyncEngine {
 
                 match connect_res {
                     Ok((ws_stream, _)) => {
-                        let was_reconnecting = backoff_secs > 1;
+                        let was_reconnecting = has_connected_once || backoff_secs > 1;
+                        has_connected_once = true;
                         backoff_secs = 1;
                         ws_engine.set_ws_connected(true);
 
@@ -358,8 +369,12 @@ impl SyncEngine {
         }
     }
 
-    fn emit_updated(&self, payload: SyncUpdatedPayload) {
-        if payload.pulled_folders > 0 || payload.pulled_notes > 0 || payload.conflicts > 0 {
+    fn emit_updated(&self, payload: SyncUpdatedPayload, attachments_changed: usize) {
+        if payload.pulled_folders > 0
+            || payload.pulled_notes > 0
+            || payload.conflicts > 0
+            || attachments_changed > 0
+        {
             let _ = self.app.emit("sync-updated", payload);
         }
     }
@@ -516,52 +531,86 @@ impl SyncEngine {
 
     /// 按需懒加载远端图片附件：先查本地缓存，缺失时自动从云端下载并落盘本地 SQLite
     pub async fn get_or_fetch_attachment(&self, id: &str) -> Result<Option<Attachment>, String> {
-        let (local, remote_meta, cfg) = {
+        let (remote_meta, cfg) = {
             let db = self
                 .db
                 .lock()
                 .map_err(|_| "数据库锁异常，请重试".to_string())?;
-            let local = db.get_attachment(id)?;
-            if local.is_some() {
-                return Ok(local);
+            if let Some(local) = db.get_attachment(id)? {
+                return Ok(Some(local));
             }
             let remote = db.get_remote_attachment_meta(id)?;
             let cfg = db.get_sync_config()?;
-            (local, remote, cfg)
+            (remote, cfg)
         };
 
-        let _ = local;
-        let Some(meta) = remote_meta else {
-            return Ok(None);
-        };
         if !cfg.is_logged_in() {
             return Ok(None);
         }
 
-        let bytes = self.download_attachment_bytes(id).await?;
-        let Some(raw_bytes) = bytes else {
+        // 即使本地 remote_attachments 暂缺元数据，只要已登录也直接按 ID 向云端拉取并通过响应头还原元信息
+        let downloaded = self.download_attachment_bytes(id).await?;
+        let Some(downloaded) = downloaded else {
             return Ok(None);
         };
 
-        let att = Attachment {
-            id: meta.id,
-            note_id: meta.note_id,
-            mime_type: meta.mime_type,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
-            width: meta.width,
-            height: meta.height,
-            created_at: meta.created_at,
+        let resolved_note_id = match remote_meta
+            .as_ref()
+            .map(|m| m.note_id.clone())
+            .or(downloaded.note_id)
+        {
+            Some(nid) if !nid.is_empty() => nid,
+            _ => {
+                let db = self
+                    .db
+                    .lock()
+                    .map_err(|_| "数据库锁异常，请重试".to_string())?;
+                db.find_note_id_referencing_attachment(id)?
+                    .unwrap_or_default()
+            }
         };
 
-        {
+        let att = Attachment {
+            id: id.to_string(),
+            note_id: resolved_note_id,
+            mime_type: remote_meta
+                .as_ref()
+                .map(|m| m.mime_type.clone())
+                .or(downloaded.mime_type)
+                .unwrap_or_else(|| "image/jpeg".to_string()),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(downloaded.bytes),
+            width: remote_meta.as_ref().and_then(|m| m.width).or(downloaded.width),
+            height: remote_meta.as_ref().and_then(|m| m.height).or(downloaded.height),
+            created_at: remote_meta.as_ref().map(|m| m.created_at).unwrap_or_else(now_ms),
+        };
+
+        if !att.note_id.is_empty() {
             let db = self
                 .db
                 .lock()
                 .map_err(|_| "数据库锁异常，请重试".to_string())?;
-            db.cache_downloaded_attachment(&att)?;
+            let _ = db.cache_downloaded_attachment(&att);
         }
 
         Ok(Some(att))
+    }
+
+    /// 同步周期内主动预取已拉取元信息的远端图片附件至本地 SQLite，避免离线重连后打开备忘录卡在加载中
+    async fn prefetch_remote_attachments(&self) -> usize {
+        let pending = {
+            let Ok(db) = self.db.lock() else {
+                return 0;
+            };
+            db.list_pending_remote_attachments(16).unwrap_or_default()
+        };
+
+        let mut downloaded_count = 0usize;
+        for meta in pending {
+            if let Ok(Some(_)) = self.get_or_fetch_attachment(&meta.id).await {
+                downloaded_count += 1;
+            }
+        }
+        downloaded_count
     }
 
     // ---------------- Core Sync Engine Cycle ----------------
@@ -579,11 +628,14 @@ impl SyncEngine {
         match result {
             Ok(total_stats) => {
                 self.set_runtime("idle", None);
-                self.emit_updated(SyncUpdatedPayload {
-                    pulled_folders: total_stats.folders_changed,
-                    pulled_notes: total_stats.notes_changed,
-                    conflicts: total_stats.conflicts_created,
-                });
+                self.emit_updated(
+                    SyncUpdatedPayload {
+                        pulled_folders: total_stats.folders_changed,
+                        pulled_notes: total_stats.notes_changed,
+                        conflicts: total_stats.conflicts_created,
+                    },
+                    total_stats.attachments_changed,
+                );
                 Ok(())
             }
             Err(err) => {
@@ -649,6 +701,10 @@ impl SyncEngine {
             let followup = self.push_one_batch().await?;
             merge_stats(&mut total, followup);
         }
+
+        // 4. 主动预取尚未缓存到本地的远端图片附件，保证同步完成即可立即离线渲染
+        let prefetched = self.prefetch_remote_attachments().await;
+        total.attachments_changed += prefetched;
 
         Ok(total)
     }
@@ -846,7 +902,10 @@ impl SyncEngine {
         Ok(total)
     }
 
-    async fn download_attachment_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, String> {
+    async fn download_attachment_bytes(
+        &self,
+        id: &str,
+    ) -> Result<Option<DownloadedAttachment>, String> {
         let mut retried = false;
         loop {
             let cfg = self.read_config()?;
@@ -876,11 +935,40 @@ impl SyncEngine {
             if !resp.status().is_success() {
                 return Err(extract_error_message(resp, "下载图片附件失败").await);
             }
+            let mime_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let note_id = resp
+                .headers()
+                .get("x-note-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let width = resp
+                .headers()
+                .get("x-width")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            let height = resp
+                .headers()
+                .get("x-height")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok());
             let bytes = resp
                 .bytes()
                 .await
                 .map_err(|e| format!("读取图片附件字节流失败：{e}"))?;
-            return Ok(Some(bytes.to_vec()));
+            return Ok(Some(DownloadedAttachment {
+                bytes: bytes.to_vec(),
+                mime_type,
+                note_id,
+                width,
+                height,
+            }));
         }
     }
 
@@ -932,6 +1020,7 @@ impl SyncEngine {
 fn merge_stats(target: &mut SyncApplyStats, delta: SyncApplyStats) {
     target.folders_changed += delta.folders_changed;
     target.notes_changed += delta.notes_changed;
+    target.attachments_changed += delta.attachments_changed;
     target.conflicts_created += delta.conflicts_created;
     target.needs_followup_push |= delta.needs_followup_push;
 }

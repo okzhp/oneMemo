@@ -261,6 +261,10 @@ export const memoApi = {
       .sort((a, b) => {
         if (trashed) return (b.deleted_at ?? 0) - (a.deleted_at ?? 0);
         if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
+        if (a.is_pinned && b.is_pinned) {
+          const pinDiff = (b.pinned_at ?? b.updated_at) - (a.pinned_at ?? a.updated_at);
+          if (pinDiff !== 0) return pinDiff;
+        }
         return b.updated_at - a.updated_at;
       });
   },
@@ -274,13 +278,20 @@ export const memoApi = {
       return invoke<Note>('create_note', { input });
     }
     const store = loadFallback();
+    const now = Date.now();
+    const isPinned = Boolean(input.is_pinned);
+    const maxPinnedAt = store.notes.reduce(
+      (max, n) => (n.is_pinned && n.deleted_at === null ? Math.max(max, n.pinned_at ?? 0) : max),
+      0
+    );
     const note: Note = {
       id: uuid(),
       folder_id: input.folder_id ?? null,
       content: input.content ?? '# \n',
-      is_pinned: Boolean(input.is_pinned),
+      is_pinned: isPinned,
+      pinned_at: isPinned ? Math.max(now, maxPinnedAt + 1) : null,
       version: 1,
-      updated_at: Date.now(),
+      updated_at: now,
       deleted_at: null,
     };
     store.notes.unshift(note);
@@ -309,7 +320,12 @@ export const memoApi = {
     const store = loadFallback();
     const note = store.notes.find((n) => n.id === id && n.deleted_at === null);
     if (!note) throw new Error('未找到指定备忘录');
+    const maxPinnedAt = store.notes.reduce(
+      (max, n) => (n.is_pinned && n.deleted_at === null ? Math.max(max, n.pinned_at ?? 0) : max),
+      0
+    );
     note.is_pinned = !note.is_pinned;
+    note.pinned_at = note.is_pinned ? Math.max(Date.now(), maxPinnedAt + 1) : null;
     note.version += 1;
     saveFallback(store);
     return { ...note };
@@ -337,6 +353,7 @@ export const memoApi = {
     if (note) {
       note.deleted_at = Date.now();
       note.is_pinned = false;
+      note.pinned_at = null;
       note.version += 1;
       note.updated_at = Date.now();
       saveFallback(store);
@@ -401,6 +418,7 @@ export const memoApi = {
       if (idSet.has(note.id) && note.deleted_at === null) {
         note.deleted_at = ts;
         note.is_pinned = false;
+        note.pinned_at = null;
         note.version += 1;
         note.updated_at = ts;
         count += 1;
@@ -558,6 +576,14 @@ export const memoApi = {
       return invoke<string>('save_export_file', { filename, content });
     }
     return null;
+  },
+
+  async copyImageToClipboard(pngBase64: string): Promise<boolean> {
+    if (isTauriRuntime()) {
+      await invoke<void>('copy_image_to_clipboard', { pngBase64 });
+      return true;
+    }
+    return false;
   },
 
   // ---------- Cloud Sync Commands ----------

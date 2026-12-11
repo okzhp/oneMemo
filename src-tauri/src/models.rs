@@ -7,6 +7,8 @@ pub struct Note {
     pub folder_id: Option<String>,
     pub content: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub pinned_at: Option<i64>,
     pub version: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,

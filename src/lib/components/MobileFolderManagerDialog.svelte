@@ -95,6 +95,7 @@
     addError = '';
     await tick();
     addInputEl?.focus();
+    addInputEl?.scrollIntoView({ block: 'nearest' });
   }
 
   function cancelAdd(): void {
@@ -129,6 +130,7 @@
     await tick();
     editInputEl?.focus();
     editInputEl?.select();
+    editInputEl?.scrollIntoView({ block: 'nearest' });
   }
 
   function cancelRename(): void {
@@ -183,7 +185,9 @@
   bind:this={dialogEl}
   closedby="any"
   aria-labelledby="mobile-folder-mgr-title"
-  class="m-auto w-[min(400px,calc(100vw-24px))] rounded-2xl shadow-2xl"
+  class="{adding || editingId
+    ? 'mx-auto mt-[max(5dvh,16px)] mb-auto'
+    : 'm-auto'} w-[min(400px,calc(100vw-24px))] rounded-2xl shadow-2xl"
   onclose={resetSubStates}
   onpointerdown={(e) => {
     if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -202,8 +206,13 @@
   }}
 >
   <div
-    class="rounded-2xl border flex flex-col max-h-[min(80dvh,560px)] overflow-hidden"
-    style="background: var(--m-card); border-color: var(--m-border); color: var(--m-fg);"
+    class="rounded-2xl border flex flex-col overflow-hidden"
+    style="
+      background: var(--m-card);
+      border-color: var(--m-border);
+      color: var(--m-fg);
+      max-height: min(78dvh, calc(100dvh - var(--kb-offset, 0px) - 36px));
+    "
   >
     <!-- Header -->
     <div
@@ -246,11 +255,12 @@
     <!-- Body -->
     <div class="p-3.5 overflow-y-auto thin-scroll space-y-2.5 flex-1">
       {#if adding}
-        <div
-          class="rounded-xl border p-3 space-y-3"
-          style="background: var(--m-bg); border-color: {addError ? 'var(--m-danger)' : 'var(--m-accent)'};"
-        >
-          <div class="flex items-center gap-2.5">
+        <div class="space-y-2.5 pb-1">
+          <!-- 独立文本框容器：按钮放在文本框外层 -->
+          <div
+            class="rounded-xl border px-3 py-2.5 flex items-center gap-2.5"
+            style="background: var(--m-bg); border-color: {addError ? 'var(--m-danger)' : 'var(--m-accent)'};"
+          >
             <svg
               aria-hidden="true"
               width="19"
@@ -295,8 +305,12 @@
             />
           </div>
 
+          {#if addError}
+            <p class="text-xs px-1" style="color: var(--m-danger);" role="alert">{addError}</p>
+          {/if}
+
           <div
-            class="flex items-center justify-between gap-1.5 pt-0.5"
+            class="flex items-center justify-between gap-1.5 px-0.5"
             role="radiogroup"
             aria-label="选择新文件夹颜色"
           >
@@ -314,22 +328,18 @@
                   class="w-5 h-5 rounded-full"
                   style="
                     background: {preset.value};
-                    box-shadow: {picked ? `0 0 0 2px var(--m-bg), 0 0 0 4px ${preset.value}` : 'none'};
+                    box-shadow: {picked ? `0 0 0 2px var(--m-card), 0 0 0 4px ${preset.value}` : 'none'};
                   "
                 ></span>
               </button>
             {/each}
           </div>
 
-          {#if addError}
-            <p class="text-xs" style="color: var(--m-danger);" role="alert">{addError}</p>
-          {/if}
-
-          <div class="flex items-center justify-end gap-2 pt-1">
+          <div class="flex items-center justify-end gap-2 pt-0.5">
             <button
               type="button"
               class="min-h-[38px] px-3.5 py-1.5 rounded-xl border text-sm font-medium"
-              style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
+              style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-muted);"
               onclick={cancelAdd}
             >
               取消
@@ -356,62 +366,63 @@
       {:else}
         <div class="space-y-1.5">
           {#each folders as folder (folder.id)}
-            <div
-              class="rounded-xl border transition-colors"
-              style="background: var(--m-bg); border-color: {editingId === folder.id ? 'var(--m-accent)' : 'var(--m-border)'};"
-            >
-              {#if editingId === folder.id}
-                <div class="p-2.5 space-y-2.5">
-                  <input
-                    bind:this={editInputEl}
-                    bind:value={editName}
-                    type="text"
-                    enterkeyhint="done"
-                    aria-label="重命名文件夹"
-                    aria-invalid={Boolean(editError)}
-                    class="w-full px-3 py-2 rounded-xl text-base border outline-none"
-                    style="background: var(--m-card); border-color: {editError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
-                    oninput={() => {
-                      editError = isDuplicateName(editName, folder.id) ? '已存在同名文件夹' : '';
-                    }}
-                    oncompositionend={(e) => {
-                      editCompEndAt = e.timeStamp;
-                    }}
-                    onkeydown={(e) => {
-                      if (e.key === 'Enter') {
-                        if (isImeConfirmEvent(e, editCompEndAt)) return;
-                        e.preventDefault();
-                        submitRename(folder);
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        cancelRename();
-                      }
-                    }}
-                  />
-                  {#if editError}
-                    <p class="text-xs px-1" style="color: var(--m-danger);" role="alert">{editError}</p>
-                  {/if}
-                  <div class="flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      class="min-h-[36px] px-3 py-1 rounded-lg border text-xs font-medium"
-                      style="background: var(--m-card); border-color: var(--m-border); color: var(--m-muted);"
-                      onclick={cancelRename}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      class="min-h-[36px] px-3.5 py-1 rounded-lg text-xs font-medium text-white"
-                      style="background: var(--m-accent);"
-                      onclick={() => submitRename(folder)}
-                    >
-                      保存
-                    </button>
-                  </div>
+            {#if editingId === folder.id}
+              <!-- 编辑态：独立文本框与外层操作按钮分离 -->
+              <div class="py-1 space-y-2.5">
+                <input
+                  bind:this={editInputEl}
+                  bind:value={editName}
+                  type="text"
+                  enterkeyhint="done"
+                  aria-label="重命名文件夹"
+                  aria-invalid={Boolean(editError)}
+                  class="w-full px-3 py-2.5 rounded-xl text-base border outline-none"
+                  style="background: var(--m-bg); border-color: {editError ? 'var(--m-danger)' : 'var(--m-accent)'}; color: var(--m-fg);"
+                  oninput={() => {
+                    editError = isDuplicateName(editName, folder.id) ? '已存在同名文件夹' : '';
+                  }}
+                  oncompositionend={(e) => {
+                    editCompEndAt = e.timeStamp;
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') {
+                      if (isImeConfirmEvent(e, editCompEndAt)) return;
+                      e.preventDefault();
+                      submitRename(folder);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRename();
+                    }
+                  }}
+                />
+                {#if editError}
+                  <p class="text-xs px-1" style="color: var(--m-danger);" role="alert">{editError}</p>
+                {/if}
+                <div class="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    class="min-h-[38px] px-3.5 py-1.5 rounded-xl border text-sm font-medium"
+                    style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-muted);"
+                    onclick={cancelRename}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    class="min-h-[38px] px-4 py-1.5 rounded-xl text-sm font-medium text-white"
+                    style="background: var(--m-accent);"
+                    onclick={() => submitRename(folder)}
+                  >
+                    保存
+                  </button>
                 </div>
-              {:else}
+              </div>
+            {:else}
+              <div
+                class="rounded-xl border transition-colors"
+                style="background: var(--m-bg); border-color: var(--m-border);"
+              >
                 <div class="min-h-[50px] pl-2.5 pr-1.5 py-1 flex items-center justify-between gap-1.5">
                   <button
                     type="button"
@@ -510,8 +521,8 @@
                     {/each}
                   </div>
                 {/if}
-              {/if}
-            </div>
+              </div>
+            {/if}
           {/each}
         </div>
       {/if}

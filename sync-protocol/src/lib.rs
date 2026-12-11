@@ -77,6 +77,8 @@ pub struct SyncNote {
     pub folder_id: Option<String>,
     pub content: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub pinned_at: Option<i64>,
     pub version: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -132,6 +134,8 @@ pub struct NotePushItem {
     pub folder_id: Option<String>,
     pub content: String,
     pub is_pinned: bool,
+    #[serde(default)]
+    pub pinned_at: Option<i64>,
     pub base_version: i64,
     pub updated_at: i64,
     #[serde(default)]

@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -351,4 +352,74 @@ pub fn save_export_file(
     std::fs::write(&dest_path, content.as_bytes()).map_err(|e| format!("写入导出文件失败: {e}"))?;
 
     Ok(dest_path.to_string_lossy().into_owned())
+}
+
+// ---------------- Native Image Clipboard ----------------
+
+#[tauri::command]
+pub fn copy_image_to_clipboard(png_base64: String) -> Result<(), String> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(png_base64.trim())
+        .map_err(|e| format!("图片数据解码失败: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "onememo-clip-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_path, &raw).map_err(|e| format!("写入临时图片失败: {e}"))?;
+        let escaped = tmp_path
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let script = format!("set the clipboard to (read (POSIX file \"{escaped}\") as «class PNGf»)");
+        let output = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(&script)
+            .output();
+        let _ = std::fs::remove_file(&tmp_path);
+        match output {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(format!(
+                "写入系统剪贴板失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => Err(format!("调用系统剪贴板失败: {e}")),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "onememo-clip-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&tmp_path, &raw).map_err(|e| format!("写入临时图片失败: {e}"))?;
+        let escaped = tmp_path.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile('{escaped}'); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()"
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = std::fs::remove_file(&tmp_path);
+        match output {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(format!(
+                "写入系统剪贴板失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => Err(format!("调用系统剪贴板失败: {e}")),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = raw;
+        Err("当前平台请使用浏览器剪贴板写入图片".to_string())
+    }
 }
