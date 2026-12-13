@@ -68,7 +68,12 @@ export interface CodeBlock {
   code: string;
 }
 
-export type EditorBlock = TextBlock | TableBlock | ImageBlock | CodeBlock;
+export interface DividerBlock {
+  id: string;
+  type: 'divider';
+}
+
+export type EditorBlock = TextBlock | TableBlock | ImageBlock | CodeBlock | DividerBlock;
 
 export interface NoteMeta {
   title: string;

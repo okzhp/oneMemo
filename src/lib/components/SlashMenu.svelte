@@ -228,6 +228,10 @@
                   <span class="text-base leading-none">“</span>
                 {:else if item.id === 'code'}
                   <span class="font-mono text-xs">&lt;/&gt;</span>
+                {:else if item.id === 'divider'}
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <line x1="4" y1="12" x2="20" y2="12" />
+                  </svg>
                 {:else}
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <rect x="3" y="3" width="18" height="18" rx="2" />

@@ -8,6 +8,7 @@ export type SlashCommandId =
   | 'numbered'
   | 'quote'
   | 'code'
+  | 'divider'
   | 'image';
 
 export interface TableDimensions {
@@ -136,6 +137,13 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     label: '代码块',
     description: '等宽字体代码片段，支持缩进与复制',
     keywords: ['code', 'codeblock', 'pre', 'dm', 'daima', '代码', '代码块'],
+  },
+  {
+    id: 'divider',
+    command: '/divider',
+    label: '分隔线',
+    description: '插入水平分隔线（---）',
+    keywords: ['divider', 'hr', 'line', 'fgx', 'fengexian', '分隔线', '分割线', '---'],
   },
   {
     id: 'image',

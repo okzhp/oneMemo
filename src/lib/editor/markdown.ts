@@ -1,4 +1,4 @@
-import type { CodeBlock, EditorBlock, ImageBlock, NoteMeta, TableBlock, TextBlock } from '../types';
+import type { CodeBlock, DividerBlock, EditorBlock, ImageBlock, NoteMeta, TableBlock, TextBlock } from '../types';
 
 let blockCounter = 0;
 export function nextBlockId(): string {
@@ -270,6 +270,13 @@ export function markdownToBlocks(content: string): EditorBlock[] {
       continue;
     }
 
+    // 水平分隔线（--- / *** / ___）
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push({ id: nextBlockId(), type: 'divider' } satisfies DividerBlock);
+      i += 1;
+      continue;
+    }
+
     // 图片块：![alt|size](src)
     const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
@@ -418,6 +425,9 @@ export function blocksToMarkdown(blocks: EditorBlock[]): string {
         lines.push(fence);
         break;
       }
+      case 'divider':
+        lines.push('---');
+        break;
       case 'image': {
         const metaAlt = block.size === 'md' ? block.alt : `${block.alt}|${block.size}`;
         lines.push(`![${metaAlt}](${block.src})`);
@@ -440,6 +450,100 @@ export function blocksToMarkdown(blocks: EditorBlock[]): string {
   }
 
   return lines.join('\n');
+}
+
+/**
+ * 将块列表序列化为干净、语义化的标准 HTML，供剪贴板带格式复制使用（兼容 Word / 飞书 / Notion / Apple Notes 等）
+ */
+export function blocksToRichHtml(
+  blocks: EditorBlock[],
+  resolveImgSrc?: (src: string) => string
+): string {
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < blocks.length) {
+    const blk = blocks[i];
+
+    if (blk.type === 'bullet') {
+      const items: string[] = [];
+      while (i < blocks.length && blocks[i].type === 'bullet') {
+        items.push(`<li>${(blocks[i] as TextBlock).html || '<br>'}</li>`);
+        i += 1;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    if (blk.type === 'numbered') {
+      const items: string[] = [];
+      while (i < blocks.length && blocks[i].type === 'numbered') {
+        items.push(`<li>${(blocks[i] as TextBlock).html || '<br>'}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    if (blk.type === 'todo') {
+      const items: string[] = [];
+      while (i < blocks.length && blocks[i].type === 'todo') {
+        const todo = blocks[i] as TextBlock;
+        const prefix = todo.checked ? '☑ ' : '☐ ';
+        const inner = todo.checked && todo.html ? `<s>${todo.html}</s>` : todo.html || '<br>';
+        items.push(`<li>${prefix}${inner}</li>`);
+        i += 1;
+      }
+      out.push(`<ul style="list-style:none;padding-left:0;">${items.join('')}</ul>`);
+      continue;
+    }
+
+    switch (blk.type) {
+      case 'h1':
+        out.push(`<h1>${blk.html || '<br>'}</h1>`);
+        break;
+      case 'h2':
+        out.push(`<h2>${blk.html || '<br>'}</h2>`);
+        break;
+      case 'h3':
+        out.push(`<h3>${blk.html || '<br>'}</h3>`);
+        break;
+      case 'quote':
+        out.push(`<blockquote><p>${blk.html || '<br>'}</p></blockquote>`);
+        break;
+      case 'p':
+        out.push(`<p>${blk.html || '<br>'}</p>`);
+        break;
+      case 'divider':
+        out.push('<hr>');
+        break;
+      case 'code': {
+        const langAttr = blk.language.trim()
+          ? ` class="language-${escapeHtml(blk.language.trim())}"`
+          : '';
+        out.push(`<pre><code${langAttr}>${escapeHtml(blk.code)}</code></pre>`);
+        break;
+      }
+      case 'image': {
+        const resolved = resolveImgSrc ? resolveImgSrc(blk.src) : blk.src;
+        out.push(`<p><img src="${escapeHtml(resolved)}" alt="${escapeHtml(blk.alt)}"></p>`);
+        break;
+      }
+      case 'table': {
+        const rowsHtml = blk.rows
+          .map(
+            (r) =>
+              `<tr>${r.map((cell) => `<td style="border:1px solid #d4d4d8;padding:6px 10px;">${cell || '<br>'}</td>`).join('')}</tr>`
+          )
+          .join('');
+        out.push(`<table style="border-collapse:collapse;"><tbody>${rowsHtml}</tbody></table>`);
+        break;
+      }
+    }
+    i += 1;
+  }
+
+  return out.join('');
 }
 
 /**
@@ -491,6 +595,10 @@ export function extractNoteMeta(content: string): NoteMeta {
 
     if (isTableSeparator(raw)) {
       hasTable = true;
+      continue;
+    }
+
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(raw)) {
       continue;
     }
 
@@ -562,7 +670,12 @@ export function extractNoteMeta(content: string): NoteMeta {
 export function isNoteContentEmpty(content: string): boolean {
   const blocks = markdownToBlocks(content);
   return blocks.every((blk) => {
-    if (blk.type === 'image' || blk.type === 'table' || blk.type === 'code') {
+    if (
+      blk.type === 'image' ||
+      blk.type === 'table' ||
+      blk.type === 'code' ||
+      blk.type === 'divider'
+    ) {
       return false;
     }
     return stripHtmlToText(blk.html).trim() === '';

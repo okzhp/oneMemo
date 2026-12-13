@@ -435,7 +435,7 @@
     <div class="flex items-center gap-0.5 shrink-0">
       <button
         type="button"
-        class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        class="hidden min-[560px]:flex touch-btn btn-hover items-center justify-center rounded-lg"
         style="color: var(--m-muted);"
         aria-label="切换外观主题（当前：{themeLabel}）"
         onclick={(e) => {
@@ -473,7 +473,7 @@
       {#if !canInline}
         <button
           type="button"
-          class="touch-btn flex items-center justify-center rounded-lg"
+          class="touch-btn btn-hover flex items-center justify-center rounded-lg"
           style="color: var(--m-muted);"
           aria-label="关闭侧栏"
           onclick={onCloseMobile}
@@ -491,7 +491,7 @@
   <nav class="px-3 min-[560px]:px-2.5 space-y-0.5" aria-label="智能分类">
     <button
       type="button"
-      class="w-full min-h-[44px] min-[560px]:min-h-0 px-3 min-[560px]:px-2.5 py-2.5 min-[560px]:py-2 rounded-xl min-[560px]:rounded-lg flex items-center justify-between text-[15px] min-[560px]:text-sm transition-colors"
+      class="w-full min-h-[44px] min-[560px]:min-h-0 px-3 min-[560px]:px-2.5 py-2.5 min-[560px]:py-2 rounded-xl min-[560px]:rounded-lg flex items-center justify-between text-[15px] min-[560px]:text-sm transition-colors {activeNav === 'all' ? '' : 'btn-hover'}"
       style="background: {activeNav === 'all' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'all' ? 'var(--m-fg)' : 'var(--m-muted)'}; font-weight: {activeNav === 'all' ? '500' : '400'};"
       onclick={() => onSelectNav('all')}
     >
@@ -510,7 +510,7 @@
     <span class="text-[13px] font-medium" style="color: var(--m-muted);">文件夹</span>
     <button
       type="button"
-      class="p-2 min-[560px]:p-1 -mr-1 min-[560px]:mr-0 rounded-lg min-[560px]:rounded-md transition-colors hover:opacity-80"
+      class="btn-hover p-2 min-[560px]:p-1 -mr-1 min-[560px]:mr-0 rounded-lg min-[560px]:rounded-md"
       style="color: var(--m-muted);"
       aria-label="新建文件夹"
       onclick={openAddFolder}
@@ -697,7 +697,7 @@
               type="button"
               class="{hoveredFolderId === folder.id || menuFolder?.id === folder.id
                 ? 'opacity-100 pointer-events-auto'
-                : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} p-2 min-[560px]:p-1 rounded-lg min-[560px]:rounded"
+                : 'opacity-0 pointer-events-none focus-visible:opacity-100 focus-visible:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto'} btn-hover p-2 min-[560px]:p-1 rounded-lg min-[560px]:rounded"
               style="background: {menuFolder?.id === folder.id ? 'var(--m-hover)' : 'transparent'}; color: var(--m-muted);"
               aria-label="文件夹 {folder.name} 更多操作"
               aria-expanded={menuFolder?.id === folder.id}
@@ -768,7 +768,7 @@
       >
         <button
           type="button"
-          class="touch-btn sidebar-utility-btn relative flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          class="touch-btn sidebar-utility-btn btn-hover relative flex items-center justify-center rounded-lg"
           style="color: {syncStatus.state === 'syncing' ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label={syncTip}
           onkeydown={(e) => {
@@ -813,7 +813,7 @@
       >
         <button
           type="button"
-          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          class="touch-btn sidebar-utility-btn btn-hover flex items-center justify-center rounded-lg"
           style="color: var(--m-muted);"
           aria-label="导出备份"
           onkeydown={(e) => {
@@ -842,7 +842,7 @@
       >
         <button
           type="button"
-          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          class="touch-btn sidebar-utility-btn btn-hover flex items-center justify-center rounded-lg"
           style="color: var(--m-muted);"
           aria-label="导入备份"
           onkeydown={(e) => {
@@ -871,7 +871,7 @@
       >
         <button
           type="button"
-          class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+          class="touch-btn sidebar-utility-btn {activeNav === 'trash' ? 'btn-hover-accent' : 'btn-hover'} flex items-center justify-center rounded-lg"
           style="background: {activeNav === 'trash' ? 'var(--m-active)' : 'transparent'}; color: {activeNav === 'trash' ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label="最近删除{trashCount > 0 ? `（${trashCount}）` : ''}"
           aria-pressed={activeNav === 'trash'}
@@ -941,7 +941,7 @@
     >
       <button
         type="button"
-        class="touch-btn sidebar-utility-btn flex items-center justify-center rounded-lg transition-colors hover:opacity-80"
+        class="touch-btn sidebar-utility-btn btn-hover flex items-center justify-center rounded-lg"
         style="color: var(--m-muted);"
         aria-label="关于"
         onkeydown={(e) => {
@@ -1011,7 +1011,7 @@
       </div>
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+        class="btn-hover w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
         style="color: var(--m-fg);"
         onclick={() => {
           const target = menuFolder;
@@ -1027,7 +1027,7 @@
       </button>
       <button
         type="button"
-        class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+        class="btn-hover-danger w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
         style="color: var(--m-danger);"
         onclick={() => {
           const target = menuFolder;
@@ -1087,7 +1087,7 @@
           type="submit"
           value="cancel"
           autofocus
-          class="px-3.5 py-1.5 rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
+          class="btn-hover-surface px-3.5 py-1.5 rounded-lg border text-sm font-medium"
           style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
         >
           取消
@@ -1095,7 +1095,7 @@
         <button
           type="submit"
           value="confirm"
-          class="px-3.5 py-1.5 rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
+          class="btn-hover-solid px-3.5 py-1.5 rounded-lg text-sm font-medium"
           style="background: var(--m-danger); color: #ffffff;"
         >
           删除

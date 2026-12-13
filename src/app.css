@@ -24,6 +24,10 @@
   --border-dark: rgba(255, 255, 255, 0.09);
   --hover-light: rgba(24, 24, 27, 0.045);
   --hover-dark: rgba(255, 255, 255, 0.06);
+  --hover-btn-light: rgba(24, 24, 27, 0.068);
+  --hover-btn-dark: rgba(255, 255, 255, 0.088);
+  --press-btn-light: rgba(24, 24, 27, 0.115);
+  --press-btn-dark: rgba(255, 255, 255, 0.145);
   --active-light: rgba(217, 119, 6, 0.11);
   --active-dark: rgba(245, 158, 11, 0.16);
   --accent-light: #d97706;
@@ -36,6 +40,8 @@
   --warn-dark: #facc15;
   --danger-light: #dc2626;
   --danger-dark: #ef4444;
+  --danger-soft-light: rgba(220, 38, 38, 0.10);
+  --danger-soft-dark: rgba(239, 68, 68, 0.16);
   --code-bg-light: rgba(217, 119, 6, 0.09);
   --code-bg-dark: rgba(245, 158, 11, 0.14);
   --code-fg-light: #b45309;
@@ -78,12 +84,15 @@
   --m-placeholder: var(--placeholder-light);
   --m-border: var(--border-light);
   --m-hover: var(--hover-light);
+  --m-hover-btn: var(--hover-btn-light);
+  --m-press-btn: var(--press-btn-light);
   --m-active: var(--active-light);
   --m-accent: var(--accent-light);
   --m-accent-soft: var(--accent-soft-light);
   --m-success: var(--success-light);
   --m-warn: var(--warn-light);
   --m-danger: var(--danger-light);
+  --m-danger-soft: var(--danger-soft-light);
   --m-code-bg: var(--code-bg-light);
   --m-code-fg: var(--code-fg-light);
   --m-code-block-bg: var(--code-block-bg-light);
@@ -111,12 +120,15 @@
     --m-placeholder: var(--placeholder-dark);
     --m-border: var(--border-dark);
     --m-hover: var(--hover-dark);
+    --m-hover-btn: var(--hover-btn-dark);
+    --m-press-btn: var(--press-btn-dark);
     --m-active: var(--active-dark);
     --m-accent: var(--accent-dark);
     --m-accent-soft: var(--accent-soft-dark);
     --m-success: var(--success-dark);
     --m-warn: var(--warn-dark);
     --m-danger: var(--danger-dark);
+    --m-danger-soft: var(--danger-soft-dark);
     --m-code-bg: var(--code-bg-dark);
     --m-code-fg: var(--code-fg-dark);
     --m-code-block-bg: var(--code-block-bg-dark);
@@ -147,12 +159,15 @@
     --m-placeholder: var(--placeholder-dark);
     --m-border: var(--border-dark);
     --m-hover: var(--hover-dark);
+    --m-hover-btn: var(--hover-btn-dark);
+    --m-press-btn: var(--press-btn-dark);
     --m-active: var(--active-dark);
     --m-accent: var(--accent-dark);
     --m-accent-soft: var(--accent-soft-dark);
     --m-success: var(--success-dark);
     --m-warn: var(--warn-dark);
     --m-danger: var(--danger-dark);
+    --m-danger-soft: var(--danger-soft-dark);
     --m-code-bg: var(--code-bg-dark);
     --m-code-fg: var(--code-fg-dark);
     --m-code-block-bg: var(--code-block-bg-dark);
@@ -182,12 +197,15 @@
     --m-placeholder: var(--placeholder-light);
     --m-border: var(--border-light);
     --m-hover: var(--hover-light);
+    --m-hover-btn: var(--hover-btn-light);
+    --m-press-btn: var(--press-btn-light);
     --m-active: var(--active-light);
     --m-accent: var(--accent-light);
     --m-accent-soft: var(--accent-soft-light);
     --m-success: var(--success-light);
     --m-warn: var(--warn-light);
     --m-danger: var(--danger-light);
+    --m-danger-soft: var(--danger-soft-light);
     --m-code-bg: var(--code-bg-light);
     --m-code-fg: var(--code-fg-light);
     --m-code-block-bg: var(--code-block-bg-light);
@@ -216,12 +234,15 @@
     --m-placeholder: light-dark(var(--placeholder-light), var(--placeholder-dark));
     --m-border: light-dark(var(--border-light), var(--border-dark));
     --m-hover: light-dark(var(--hover-light), var(--hover-dark));
+    --m-hover-btn: light-dark(var(--hover-btn-light), var(--hover-btn-dark));
+    --m-press-btn: light-dark(var(--press-btn-light), var(--press-btn-dark));
     --m-active: light-dark(var(--active-light), var(--active-dark));
     --m-accent: light-dark(var(--accent-light), var(--accent-dark));
     --m-accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
     --m-success: light-dark(var(--success-light), var(--success-dark));
     --m-warn: light-dark(var(--warn-light), var(--warn-dark));
     --m-danger: light-dark(var(--danger-light), var(--danger-dark));
+    --m-danger-soft: light-dark(var(--danger-soft-light), var(--danger-soft-dark));
     --m-code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
     --m-code-fg: light-dark(var(--code-fg-light), var(--code-fg-dark));
     --m-code-block-bg: light-dark(var(--code-block-bg-light), var(--code-block-bg-dark));
@@ -265,6 +286,93 @@ body,
 
 button {
   cursor: default;
+}
+
+/* Desktop fine-pointer hover & press feedback (Scheme A: Apple soft tint, cursor stays default) */
+@media (hover: hover) and (pointer: fine) {
+  .btn-hover,
+  .btn-hover-accent,
+  .btn-hover-danger,
+  .btn-hover-surface,
+  .btn-hover-solid {
+    transition:
+      background-color 130ms ease,
+      color 130ms ease,
+      filter 130ms ease,
+      box-shadow 130ms ease,
+      transform 100ms ease;
+  }
+
+  .btn-hover:not(:disabled):hover {
+    background-color: var(--m-hover-btn) !important;
+    color: var(--m-fg) !important;
+  }
+
+  .btn-hover:not(:disabled):active {
+    background-color: var(--m-press-btn) !important;
+    transform: scale(0.97);
+  }
+
+  .btn-hover-accent:not(:disabled):hover {
+    background-color: var(--m-accent-soft) !important;
+    color: var(--m-accent) !important;
+  }
+
+  .btn-hover-accent:not(:disabled):active {
+    background-color: color-mix(in srgb, var(--m-accent) 20%, transparent) !important;
+    transform: scale(0.97);
+  }
+
+  .btn-hover-danger:not(:disabled):hover {
+    background-color: var(--m-danger-soft) !important;
+    color: var(--m-danger) !important;
+  }
+
+  .btn-hover-danger:not(:disabled):active {
+    background-color: color-mix(in srgb, var(--m-danger) 20%, transparent) !important;
+    transform: scale(0.97);
+  }
+
+  .btn-hover-surface:not(:disabled):hover {
+    background-color: var(--m-press-btn) !important;
+    color: var(--m-fg) !important;
+  }
+
+  .btn-hover-surface:not(:disabled):active {
+    transform: scale(0.97);
+  }
+
+  .btn-hover-solid:not(:disabled):hover {
+    filter: brightness(1.09);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+
+  .btn-hover-solid:not(:disabled):active {
+    filter: brightness(0.96);
+    transform: scale(0.97);
+  }
+
+  .note-card-surface:hover {
+    background: var(--note-hover-bg, var(--m-hover));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn-hover,
+  .btn-hover-accent,
+  .btn-hover-danger,
+  .btn-hover-surface,
+  .btn-hover-solid {
+    transition: none;
+  }
+
+  .btn-hover:not(:disabled):active,
+  .btn-hover-accent:not(:disabled):active,
+  .btn-hover-danger:not(:disabled):active,
+  .btn-hover-surface:not(:disabled):active,
+  .btn-hover-solid:not(:disabled):active {
+    transform: none;
+  }
 }
 
 :root {
@@ -447,8 +555,13 @@ dialog::backdrop {
   color: var(--m-code-fg);
   border: 1px solid color-mix(in srgb, var(--m-code-fg) 22%, transparent);
   padding: 0.08em 0.36em;
+  margin-inline: 1px;
   border-radius: 5px;
   overflow-wrap: anywhere;
+}
+
+.rich-editable code[data-empty-tag="true"] {
+  padding-inline: 0.45em;
 }
 
 .rich-editable a {
@@ -494,6 +607,149 @@ dialog::backdrop {
   border-left: 3px solid var(--m-accent);
   padding-left: 0.85rem;
   color: var(--m-muted);
+}
+
+/* Folded blocks hidden under a collapsed body heading (keeps DOM block count synced) */
+.doc-block-folded {
+  display: none !important;
+}
+
+/* Horizontal divider block (---) */
+.divider-block-line {
+  height: 1px;
+  background: color-mix(in srgb, var(--m-fg) 16%, transparent);
+  border-radius: 999px;
+}
+
+/* Collapsible body heading row (H1/H2/H3 with idx > 0) */
+.heading-fold-row {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25rem;
+}
+
+.heading-fold-row.heading-fold-h2 {
+  margin-top: 0.45rem;
+}
+
+.heading-fold-row.heading-fold-h3 {
+  margin-top: 0.35rem;
+}
+
+.heading-fold-row .block-h2,
+.heading-fold-row .block-h3 {
+  margin-top: 0;
+}
+
+.heading-fold-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  color: var(--m-muted);
+  opacity: 0.52;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.heading-fold-h1 > .heading-fold-btn {
+  margin-top: 0.45rem;
+}
+
+.heading-fold-h2 > .heading-fold-btn {
+  margin-top: 0.28rem;
+}
+
+.heading-fold-h3 > .heading-fold-btn {
+  margin-top: 0.16rem;
+}
+
+.heading-fold-row:hover .heading-fold-btn,
+.heading-fold-btn:focus-visible,
+.heading-fold-btn.is-folded {
+  opacity: 1;
+}
+
+.heading-fold-btn:hover {
+  background: var(--m-hover);
+  color: var(--m-fg);
+}
+
+.heading-fold-btn.is-folded {
+  color: var(--m-accent);
+}
+
+.heading-fold-chevron {
+  transition: transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transform: rotate(0deg);
+}
+
+.heading-fold-chevron.folded {
+  transform: rotate(-90deg);
+}
+
+.heading-folded-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.4rem;
+  height: 1.25rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  background: var(--m-hover);
+  color: var(--m-muted);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.heading-folded-pill:hover {
+  background: var(--m-accent-soft);
+  color: var(--m-accent);
+}
+
+/* Desktop wide padding: pull heading fold toggle cleanly into the left gutter so text stays flush */
+@media (min-width: 640px) {
+  .heading-fold-row {
+    gap: 0;
+  }
+
+  .heading-fold-btn {
+    position: absolute;
+    left: -1.65rem;
+    opacity: 0.35;
+  }
+
+  .heading-fold-row:hover .heading-fold-btn,
+  .heading-fold-row:focus-within .heading-fold-btn,
+  .heading-fold-btn.is-folded {
+    opacity: 1;
+  }
+}
+
+@media (pointer: coarse) {
+  .heading-fold-btn {
+    opacity: 0.72;
+  }
+
+  .heading-fold-btn::after {
+    content: '';
+    position: absolute;
+    inset: -10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .heading-fold-btn,
+  .heading-fold-chevron,
+  .heading-folded-pill {
+    transition: none;
+  }
 }
 
 .todo-done {

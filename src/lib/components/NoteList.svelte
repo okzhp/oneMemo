@@ -633,7 +633,7 @@
     <div class="min-h-[52px] min-[560px]:min-h-12 px-3.5 min-[560px]:px-3 flex items-center justify-between gap-2 shrink-0 border-b" style="border-color: var(--m-border);">
       <button
         type="button"
-        class="touch-btn inline-flex items-center gap-2 text-[15px] min-[560px]:text-sm font-medium transition-opacity hover:opacity-80"
+        class="touch-btn btn-hover inline-flex items-center gap-2 px-1.5 -ml-1.5 rounded-lg text-[15px] min-[560px]:text-sm font-medium"
         style="color: var(--m-fg);"
         onclick={toggleSelectAll}
       >
@@ -656,7 +656,7 @@
 
       <button
         type="button"
-        class="touch-btn px-2.5 min-[560px]:px-2 py-1 rounded-lg text-[15px] min-[560px]:text-sm font-medium transition-opacity hover:opacity-80"
+        class="touch-btn btn-hover-accent px-2.5 min-[560px]:px-2 py-1 rounded-lg text-[15px] min-[560px]:text-sm font-medium"
         style="color: var(--m-accent);"
         onclick={exitBatchMode}
       >
@@ -673,25 +673,15 @@
           inert={isSearchOpen}
         >
           <div class="flex items-center gap-1 min-w-0">
-            <!-- Desktop-Only Sidebar Toggle (Left half filled with green/yellow for cloud sync status) -->
+            <!-- Desktop-Only Sidebar Toggle -->
             <button
               type="button"
-              class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg transition-colors shrink-0"
+              class="hidden min-[560px]:flex touch-btn btn-hover items-center justify-center rounded-lg shrink-0"
               style="color: var(--m-muted);"
-              aria-label={syncStatus.configured
-                ? `展开或收起文件夹栏（云端${mobileIsSynced ? '已同步' : '待同步'}）`
-                : '展开或收起文件夹栏'}
+              aria-label="展开或收起文件夹栏"
               onclick={onToggleSidebar}
             >
               <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                {#if syncStatus.configured}
-                  <path
-                    d="M5 3H9V21H5A2 2 0 0 1 3 19V5A2 2 0 0 1 5 3Z"
-                    stroke="none"
-                    fill={mobileIsSynced ? 'var(--m-success)' : 'var(--m-warn)'}
-                    class:animate-pulse={syncStatus.state === 'syncing'}
-                  />
-                {/if}
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <line x1="9" y1="3" x2="9" y2="21" />
               </svg>
@@ -752,7 +742,7 @@
             {#if isTrash && notes.length > 0}
               <button
                 type="button"
-                class="order-first min-[560px]:order-last touch-btn px-2.5 py-1 rounded-xl min-[560px]:rounded-lg text-[13px] font-medium mr-0.5 min-[560px]:mr-0"
+                class="order-first min-[560px]:order-last touch-btn btn-hover-danger px-2.5 py-1 rounded-xl min-[560px]:rounded-lg text-[13px] font-medium mr-0.5 min-[560px]:mr-0"
                 style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
                 onclick={onEmptyTrash}
               >
@@ -762,7 +752,7 @@
 
             <button
               type="button"
-              class="mobile-header-icon-btn touch-btn flex items-center justify-center rounded-xl min-[560px]:rounded-lg transition-colors"
+              class="mobile-header-icon-btn touch-btn btn-hover flex items-center justify-center rounded-xl min-[560px]:rounded-lg"
               aria-label="搜索"
               onclick={focusSearch}
             >
@@ -860,7 +850,7 @@
             <!-- Desktop Close Search Button (Unchanged on >= 560px) -->
             <button
               type="button"
-              class="hidden min-[560px]:flex absolute right-1.5 p-1 rounded-lg hover:opacity-80"
+              class="hidden min-[560px]:flex btn-hover absolute right-1.5 p-1 rounded-lg"
               style="color: var(--m-muted);"
               aria-label="关闭搜索"
               onmousedown={(e) => e.preventDefault()}
@@ -890,7 +880,7 @@
         <button
           type="button"
           data-keep-draft="true"
-          class="hidden min-[560px]:flex touch-btn items-center justify-center rounded-lg shrink-0 transition-colors hover:opacity-80"
+          class="hidden min-[560px]:flex touch-btn btn-hover-accent items-center justify-center rounded-lg shrink-0"
           style="color: var(--m-accent);"
           aria-label="新建备忘录"
           onclick={() => onCreateNote()}
@@ -1236,6 +1226,7 @@
             class:mobile-swipe-open={isOpenSwipe}
             style="
               --note-bg: {selected ? 'var(--m-active)' : contextNote?.id === note.id ? 'var(--m-hover)' : 'var(--m-list)'};
+              --note-hover-bg: {selected ? 'var(--m-active)' : 'var(--m-hover)'};
               {swipeOffset > 0 ? `transform: translate3d(-${swipeOffset}px, 0, 0);` : ''}
             "
             ontouchstart={(e) => handleSwipeTouchStart(note, e)}
@@ -1447,7 +1438,7 @@
           <button
             type="button"
             aria-expanded={pinnedOpen}
-            class="w-full px-1.5 min-[560px]:px-2 py-1.5 min-[560px]:py-1 rounded-lg flex items-center gap-1.5 text-[13px] font-medium select-none transition-colors"
+            class="btn-hover w-full px-1.5 min-[560px]:px-2 py-1.5 min-[560px]:py-1 rounded-lg flex items-center gap-1.5 text-[13px] font-medium select-none"
             style="color: var(--m-muted);"
             onclick={togglePinnedOpen}
           >
@@ -1515,7 +1506,7 @@
         {#if !contextNote.deleted_at}
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="{contextNote.is_pinned ? 'btn-hover-accent' : 'btn-hover'} w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: {contextNote.is_pinned ? 'var(--m-accent)' : 'var(--m-fg)'};"
             onclick={() => {
               const target = contextNote;
@@ -1531,7 +1522,7 @@
           </button>
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-fg);"
             onclick={() => {
               const target = contextNote;
@@ -1550,7 +1541,7 @@
           </button>
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover-danger w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-danger);"
             onclick={() => {
               const target = contextNote;
@@ -1568,7 +1559,7 @@
         {:else}
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover-accent w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-accent);"
             onclick={() => {
               const target = contextNote;
@@ -1584,7 +1575,7 @@
           </button>
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-fg);"
             onclick={() => {
               const target = contextNote;
@@ -1603,7 +1594,7 @@
           </button>
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover-danger w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-danger);"
             onclick={() => {
               const target = contextNote;
@@ -1637,7 +1628,7 @@
           <button
             type="button"
             disabled={selectedCount === 0}
-            class="px-4 min-[560px]:px-3 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium transition-opacity hover:opacity-85 disabled:opacity-40"
+            class="btn-hover-accent px-4 min-[560px]:px-3 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium disabled:opacity-40"
             style="background: var(--m-accent-soft); color: var(--m-accent);"
             onclick={() => onBatchRestore([...selectedIds])}
           >
@@ -1646,7 +1637,7 @@
           <button
             type="button"
             disabled={selectedCount === 0}
-            class="px-4 min-[560px]:px-3 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+            class="btn-hover-solid px-4 min-[560px]:px-3 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium disabled:opacity-40"
             style="background: var(--m-danger); color: #ffffff;"
             onclick={() => onBatchPurge([...selectedIds])}
           >
@@ -1673,7 +1664,7 @@
           <button
             type="button"
             disabled={selectedCount === 0}
-            class="px-4 min-[560px]:px-3.5 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+            class="btn-hover-solid px-4 min-[560px]:px-3.5 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-[13px] font-medium disabled:opacity-40"
             style="background: var(--m-danger); color: #ffffff;"
             onclick={() => onBatchSoftDelete([...selectedIds])}
           >

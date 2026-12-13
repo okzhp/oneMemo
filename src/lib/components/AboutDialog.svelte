@@ -88,7 +88,7 @@
         type="submit"
         value="close"
         autofocus
-        class="w-full min-h-[44px] py-2.5 rounded-xl border text-sm font-medium transition-opacity active:opacity-80"
+        class="btn-hover-surface w-full min-h-[44px] py-2.5 rounded-xl border text-sm font-medium active:opacity-80"
         style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
       >
         关闭

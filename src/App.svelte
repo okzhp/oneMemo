@@ -1599,15 +1599,32 @@
         void flushAllPendingSaves();
       }
     };
-    // 桌面端禁用 WebView / 浏览器默认系统右键菜单；移动端保留编辑区/输入框原生复制剪切粘贴菜单
+    // 桌面端：选中文字后放行系统原生右键菜单（复制/剪切/粘贴/查询等），无选区空白处仍保持静默；移动端保留编辑区/输入框原生菜单
     const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
       const isTouch =
         viewportWidth < MOBILE_BREAKPOINT ||
         Boolean(window.matchMedia?.('(pointer: coarse)').matches);
       if (isTouch) {
-        const target = e.target as HTMLElement | null;
         if (target?.closest('.editor-doc-root, [contenteditable="true"], textarea, input')) {
           return;
+        }
+      } else {
+        if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+          if ((target.selectionEnd ?? 0) > (target.selectionStart ?? 0)) {
+            return;
+          }
+        } else {
+          const sel = window.getSelection();
+          if (
+            sel &&
+            sel.rangeCount > 0 &&
+            !sel.isCollapsed &&
+            sel.toString().replace(/\u200B/g, '').length > 0 &&
+            target?.closest('.editor-doc-root, [contenteditable="true"], [data-editor-surface], textarea, input')
+          ) {
+            return;
+          }
         }
       }
       e.preventDefault();
@@ -1852,7 +1869,7 @@
       {#if toastActionLabel && toastActionFn}
         <button
           type="button"
-          class="font-medium shrink-0"
+          class="btn-hover-accent px-2 py-0.5 rounded-md font-medium shrink-0"
           style="color: var(--m-accent);"
           onclick={() => {
             toastActionFn?.();
@@ -1921,7 +1938,7 @@
             type="submit"
             value="cancel"
             autofocus
-            class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm font-medium transition-opacity hover:opacity-85"
+            class="btn-hover-surface px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm font-medium"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           >
             取消
@@ -1929,7 +1946,7 @@
           <button
             type="submit"
             value="confirm"
-            class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm font-medium transition-opacity hover:opacity-90"
+            class="btn-hover-solid px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm font-medium"
             style="background: var(--m-danger); color: #ffffff;"
           >
             {pendingDelete.kind === 'soft' || pendingDelete.kind === 'batch-soft'

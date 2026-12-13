@@ -207,7 +207,7 @@
       </div>
       <button
         type="button"
-        class="p-2 min-[560px]:p-1.5 rounded-lg transition-opacity hover:opacity-75"
+        class="btn-hover p-2 min-[560px]:p-1.5 rounded-lg"
         style="color: var(--m-muted);"
         aria-label="关闭云端同步弹窗"
         onclick={close}
@@ -226,7 +226,7 @@
       <div class="flex justify-end">
         <button
           type="button"
-          class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium"
+          class="btn-hover-surface px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium"
           style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
           onclick={close}
         >
@@ -297,7 +297,7 @@
         <button
           type="button"
           disabled={submitting}
-          class="px-3.5 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
+          class="btn-hover-danger px-3.5 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium disabled:opacity-50"
           style="background: transparent; border-color: var(--m-border); color: var(--m-danger);"
           onclick={() => void handleLogout()}
         >
@@ -307,7 +307,7 @@
         <button
           type="button"
           disabled={syncingNow || status.state === 'syncing'}
-          class="px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
+          class="btn-hover-solid px-4 py-2.5 min-[560px]:px-3.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium disabled:opacity-60"
           style="background: var(--m-accent); color: #ffffff;"
           onclick={() => void handleSyncNow()}
         >
@@ -326,7 +326,7 @@
           type="button"
           role="tab"
           aria-selected={mode === 'login'}
-          class="py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
+          class="{mode === 'login' ? '' : 'btn-hover'} py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
           style="background: {mode === 'login' ? 'var(--m-card)' : 'transparent'}; color: {mode === 'login' ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={() => {
             mode = 'login';
@@ -339,7 +339,7 @@
           type="button"
           role="tab"
           aria-selected={mode === 'register'}
-          class="py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
+          class="{mode === 'register' ? '' : 'btn-hover'} py-2 min-[560px]:py-1.5 rounded-[10px] font-medium transition-colors"
           style="background: {mode === 'register' ? 'var(--m-card)' : 'transparent'}; color: {mode === 'register' ? 'var(--m-fg)' : 'var(--m-muted)'};"
           onclick={() => {
             mode = 'register';
@@ -416,7 +416,7 @@
             />
             <button
               type="button"
-              class="absolute right-2 px-2 py-1.5 min-[560px]:px-1.5 min-[560px]:py-1 text-xs min-[560px]:text-[11px] rounded hover:opacity-80"
+              class="btn-hover absolute right-2 px-2 py-1.5 min-[560px]:px-1.5 min-[560px]:py-1 text-xs min-[560px]:text-[11px] rounded"
               style="color: var(--m-muted);"
               aria-label={showPassword ? '隐藏密码' : '显示密码'}
               onclick={() => (showPassword = !showPassword)}
@@ -464,7 +464,7 @@
         <div class="pt-1 flex items-center justify-end gap-2">
           <button
             type="button"
-            class="px-4 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-85"
+            class="btn-hover-surface px-4 py-2.5 min-[560px]:px-3 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg border text-sm min-[560px]:text-xs font-medium"
             style="background: var(--m-hover); border-color: var(--m-border); color: var(--m-fg);"
             onclick={close}
           >
@@ -473,7 +473,7 @@
           <button
             type="submit"
             disabled={submitting}
-            class="px-4 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium transition-opacity hover:opacity-90 disabled:opacity-60"
+            class="btn-hover-solid px-4 py-2.5 min-[560px]:py-1.5 rounded-xl min-[560px]:rounded-lg text-sm min-[560px]:text-xs font-medium disabled:opacity-60"
             style="background: var(--m-accent); color: #ffffff;"
           >
             {submitting

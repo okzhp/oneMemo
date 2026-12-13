@@ -177,7 +177,7 @@
       <form method="dialog">
         <button
           type="submit"
-          class="text-xs px-2 py-0.5 rounded"
+          class="btn-hover-surface text-xs px-2 py-0.5 rounded"
           style="background: var(--m-hover); color: var(--m-muted);"
         >
           ESC

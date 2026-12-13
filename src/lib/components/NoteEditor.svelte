@@ -4,24 +4,32 @@
     consumeSlashTokenInBlock,
     detectMarkdownShortcut,
     detectSlashTrigger,
+    ensureCodeBoundaryAnchors,
+    escapeCodeCaretIfClickedOutside,
     extractAfterHtml,
     extractBeforeHtml,
-    extractSelectedTextAcrossBlocks,
+    extractSelectedFormatted,
     findDocBlockEl,
     getDocBlockIdx,
     getRangeDocSpan,
     isCaretAtBlockEnd,
     isCaretAtBlockStart,
+    prepareBackspacePastCodeAnchor,
     setCaretInBlock,
     splitBlockHtmlAtRange,
+    syncEmptyCodeTags,
     tryConvertBacktickInlineCode,
+    tryEscapeCodeBoundaryOnArrow,
+    tryRemoveEmptyCodeOnBackspace,
   } from '../editor/docSelection';
   import { isImeConfirmEvent } from '../editor/ime';
   import { deleteStoredAttachment, processAndStoreImage, resolveImageSrc } from '../editor/image';
   import {
     blocksToMarkdown,
+    blocksToRichHtml,
     escapeHtml,
     extractNoteMeta,
+    inlineMarkdownToHtml,
     markdownToBlocks,
     nextBlockId,
     sanitizeInlineHtml,
@@ -41,6 +49,7 @@
   import { MOD_LABEL } from '../platform';
   import type {
     CodeBlock,
+    DividerBlock,
     EditorBlock,
     Folder,
     ImageBlock,
@@ -133,15 +142,22 @@
   let moreFbLeft = $state(16);
   let moreFbTop = $state(52);
 
-  // Editor right-click context menu (copy image / copy selected text)
-  type EditorContextPayload =
-    | { kind: 'image'; src: string; imgEl: HTMLImageElement | null; inLightbox: boolean }
-    | { kind: 'text'; text: string };
+  // Editor right-click context menu (copy image; desktop text selection uses native OS menu)
+  type EditorContextPayload = {
+    kind: 'image';
+    src: string;
+    imgEl: HTMLImageElement | null;
+    inLightbox: boolean;
+  };
   let editorContext = $state<EditorContextPayload | null>(null);
   let editorContextPopoverEl = $state<HTMLDivElement | null>(null);
   let lightboxContextMenuEl = $state<HTMLDivElement | null>(null);
   let editorContextLeft = $state(16);
   let editorContextTop = $state(16);
+
+  // Body heading collapse state (H1/H2/H3 with idx > 0; parent heading folds child subheadings)
+  const FOLDED_HEADINGS_STORAGE_KEY = 'onememo_folded_headings_v1';
+  let collapsedHeadingIds = $state<Set<string>>(new Set());
 
   // In-note Find bar (Cmd/Ctrl+F) state (CSS Custom Highlight API, zero DOM mutation)
   let findOpen = $state(false);
@@ -203,16 +219,190 @@
   let codeRefs: Record<string, HTMLTextAreaElement | undefined> = {};
 
   function isTextBlock(blk: EditorBlock | undefined): blk is TextBlock {
-    return Boolean(blk && blk.type !== 'table' && blk.type !== 'image' && blk.type !== 'code');
+    return Boolean(
+      blk &&
+        blk.type !== 'table' &&
+        blk.type !== 'image' &&
+        blk.type !== 'code' &&
+        blk.type !== 'divider'
+    );
   }
+
+  function headingLevel(blk: EditorBlock | undefined): 0 | 1 | 2 | 3 {
+    if (!blk) return 0;
+    if (blk.type === 'h1') return 1;
+    if (blk.type === 'h2') return 2;
+    if (blk.type === 'h3') return 3;
+    return 0;
+  }
+
+  function getHeadingSectionEnd(list: EditorBlock[], headingIdx: number): number {
+    const level = headingLevel(list[headingIdx]);
+    if (headingIdx <= 0 || level === 0) return headingIdx;
+    let j = headingIdx + 1;
+    while (j < list.length) {
+      const nextLvl = headingLevel(list[j]);
+      if (nextLvl > 0 && nextLvl <= level) break;
+      j += 1;
+    }
+    return j - 1;
+  }
+
+  function getFoldedChildCount(idx: number): number {
+    return Math.max(0, getHeadingSectionEnd(blocks, idx) - idx);
+  }
+
+  function readFoldedHeadingStore(): Record<string, number[]> {
+    try {
+      const raw = localStorage.getItem(FOLDED_HEADINGS_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const out: Record<string, number[]> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (Array.isArray(v)) {
+          const clean = v.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0);
+          if (clean.length > 0) out[k] = clean;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function loadFoldedHeadingIdsForNote(noteId: string, list: EditorBlock[]): Set<string> {
+    if (!noteId || noteId.startsWith('draft_')) return new Set();
+    const store = readFoldedHeadingStore();
+    const indices = store[noteId] ?? [];
+    const next = new Set<string>();
+    for (const idx of indices) {
+      const blk = list[idx];
+      if (idx > 0 && headingLevel(blk) > 0) {
+        next.add(blk.id);
+      }
+    }
+    return next;
+  }
+
+  function persistFoldedHeadings(noteId: string | null, list: EditorBlock[], collapsed: Set<string>): void {
+    if (!noteId || noteId.startsWith('draft_')) return;
+    try {
+      const store = readFoldedHeadingStore();
+      const indices: number[] = [];
+      for (let i = 1; i < list.length; i += 1) {
+        if (headingLevel(list[i]) > 0 && collapsed.has(list[i].id)) {
+          indices.push(i);
+        }
+      }
+      if (indices.length > 0) {
+        store[noteId] = indices;
+      } else {
+        delete store[noteId];
+      }
+      const keys = Object.keys(store);
+      if (keys.length > 200) {
+        for (const k of keys.slice(0, keys.length - 200)) {
+          delete store[k];
+        }
+      }
+      localStorage.setItem(FOLDED_HEADINGS_STORAGE_KEY, JSON.stringify(store));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function pruneCollapsedHeadingIds(list: EditorBlock[]): void {
+    if (collapsedHeadingIds.size === 0) return;
+    let changed = false;
+    const next = new Set<string>();
+    for (let i = 1; i < list.length; i += 1) {
+      if (headingLevel(list[i]) > 0 && collapsedHeadingIds.has(list[i].id)) {
+        next.add(list[i].id);
+      }
+    }
+    if (next.size !== collapsedHeadingIds.size) {
+      changed = true;
+    }
+    if (changed) {
+      collapsedHeadingIds = next;
+      persistFoldedHeadings(loadedNoteId, list, next);
+    }
+  }
+
+  function toggleHeadingCollapse(blockId: string): void {
+    const next = new Set(collapsedHeadingIds);
+    if (next.has(blockId)) {
+      next.delete(blockId);
+    } else {
+      next.add(blockId);
+    }
+    collapsedHeadingIds = next;
+    persistFoldedHeadings(loadedNoteId, blocks, next);
+    requestAnimationFrame(updateEditorScrollState);
+  }
+
+  function expandHeadingById(blockId: string): void {
+    if (!collapsedHeadingIds.has(blockId)) return;
+    const next = new Set(collapsedHeadingIds);
+    next.delete(blockId);
+    collapsedHeadingIds = next;
+    persistFoldedHeadings(loadedNoteId, blocks, next);
+    requestAnimationFrame(updateEditorScrollState);
+  }
+
+  function expandHeadingsCoveringIndex(targetIdx: number): boolean {
+    if (collapsedHeadingIds.size === 0 || targetIdx <= 0) return false;
+    const toExpand: string[] = [];
+    for (let i = 1; i < targetIdx; i += 1) {
+      const blk = blocks[i];
+      if (headingLevel(blk) > 0 && collapsedHeadingIds.has(blk.id)) {
+        if (targetIdx <= getHeadingSectionEnd(blocks, i)) {
+          toExpand.push(blk.id);
+        }
+      }
+    }
+    if (toExpand.length === 0) return false;
+    const next = new Set(collapsedHeadingIds);
+    for (const id of toExpand) next.delete(id);
+    collapsedHeadingIds = next;
+    persistFoldedHeadings(loadedNoteId, blocks, next);
+    requestAnimationFrame(updateEditorScrollState);
+    return true;
+  }
+
+  const hiddenBlockIndices = $derived.by((): Set<number> => {
+    const hidden = new Set<number>();
+    if (collapsedHeadingIds.size === 0) return hidden;
+    let activeFoldLevel: number | null = null;
+    for (let i = 0; i < blocks.length; i += 1) {
+      const blk = blocks[i];
+      const lvl = headingLevel(blk);
+      if (activeFoldLevel !== null) {
+        if (lvl > 0 && lvl <= activeFoldLevel) {
+          activeFoldLevel = null;
+        } else {
+          hidden.add(i);
+          continue;
+        }
+      }
+      if (i > 0 && lvl > 0 && collapsedHeadingIds.has(blk.id)) {
+        activeFoldLevel = lvl;
+      }
+    }
+    return hidden;
+  });
 
   export function adoptNoteId(oldId: string, newId: string): void {
     if (loadedNoteId === oldId) {
       loadedNoteId = newId;
+      persistFoldedHeadings(newId, blocks, collapsedHeadingIds);
     }
   }
 
   function blockContentSignature(blk: EditorBlock): string {
+    if (blk.type === 'divider') {
+      return 'divider';
+    }
     if (blk.type === 'code') {
       return `code:${blk.language}\u0000${blk.code}`;
     }
@@ -335,6 +525,7 @@
     blocks = reconciled;
     currentMarkdown = nextMd;
     domRevision += 1;
+    pruneCollapsedHeadingIds(reconciled);
     if (selectedRange && selectedRange.end >= reconciled.length) {
       selectedRange = null;
     }
@@ -469,7 +660,16 @@
         container.nodeType === Node.ELEMENT_NODE
           ? (container as HTMLElement)
           : container.parentElement;
-      el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const wrap = el?.closest<HTMLElement>('[data-block-idx]');
+      const matchIdx = wrap ? Number(wrap.dataset.blockIdx) : -1;
+      if (Number.isInteger(matchIdx) && hiddenBlockIndices.has(matchIdx)) {
+        expandHeadingsCoveringIndex(matchIdx);
+        requestAnimationFrame(() => {
+          el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+      } else {
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
     }
   }
 
@@ -533,6 +733,7 @@
       undoStack = [];
       redoStack = [];
       selectedRange = null;
+      collapsedHeadingIds = new Set();
       closeFind();
       closeEditorContextMenu();
       closeMoreMenu();
@@ -544,8 +745,10 @@
     }
     if (note.id !== loadedNoteId) {
       loadedNoteId = note.id;
-      blocks = markdownToBlocks(note.content);
-      currentMarkdown = blocksToMarkdown(blocks);
+      const parsed = markdownToBlocks(note.content);
+      blocks = parsed;
+      currentMarkdown = blocksToMarkdown(parsed);
+      collapsedHeadingIds = loadFoldedHeadingIdsForNote(note.id, parsed);
       undoStack = [];
       redoStack = [];
       lastHistoryPushAt = 0;
@@ -561,7 +764,7 @@
       closeSlashMenu();
       closeToolbarTablePicker();
       mobileTablePickerOpen = false;
-      hydrateImages(blocks);
+      hydrateImages(parsed);
     }
   });
 
@@ -896,16 +1099,11 @@
     }
   }
 
-  function isTouchLikeViewport(): boolean {
-    if (typeof window === 'undefined') return false;
-    return window.innerWidth < 560 || Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-  }
-
   function handleEditorContextMenu(e: MouseEvent): void {
     const target = e.target as HTMLElement | null;
     if (!target) return;
 
-    // 1. 右键图片（正文图片或放大预览灯箱内的图片）
+    // 1. 右键图片（正文图片或放大预览灯箱内的图片）保留自定义「复制图片」菜单
     const imgEl =
       target instanceof HTMLImageElement ? target : target.closest<HTMLImageElement>('img');
     if (imgEl && (imgEl.currentSrc || imgEl.src)) {
@@ -919,47 +1117,7 @@
       return;
     }
 
-    // 移动端保留系统原生文字选区菜单（复制 / 剪切 / 粘贴 / 全选）
-    if (isTouchLikeViewport()) {
-      if (editorContext) closeEditorContextMenu();
-      return;
-    }
-
-    // 2. 桌面端右键选中文字（统一文档跨行选区 / 代码块与输入框选区 / 表格单元格选区）
-    let selectedText = '';
-    if (selectedRange) {
-      selectedText = blocksToMarkdown(getSelectedBlocksSlice());
-    } else if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-      const start = target.selectionStart ?? 0;
-      const end = target.selectionEnd ?? 0;
-      if (end > start) {
-        selectedText = target.value.slice(start, end);
-      }
-    } else {
-      const sel = window.getSelection();
-      if (
-        sel &&
-        sel.rangeCount > 0 &&
-        !sel.isCollapsed &&
-        sel.anchorNode &&
-        editorSectionEl?.contains(sel.anchorNode)
-      ) {
-        const range = sel.getRangeAt(0);
-        selectedText =
-          blocksRootEl && blocksRootEl.contains(sel.anchorNode)
-            ? extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks)
-            : sel.toString();
-      }
-    }
-
-    if (selectedText.length > 0) {
-      e.preventDefault();
-      e.stopPropagation();
-      openEditorContextMenu({ kind: 'text', text: selectedText }, e);
-      return;
-    }
-
-    // 3. 其余无选中内容区域不弹出任何菜单（由全局监听拦截系统弹窗）
+    // 2. 桌面端与移动端选中文字均交由系统原生右键菜单处理（复制/剪切/粘贴/查询等）；空白处由全局监听静默拦截
     if (editorContext) {
       closeEditorContextMenu();
     }
@@ -1077,6 +1235,47 @@
     }
   }
 
+  async function writeClipboardFormatted(markdown: string, html: string): Promise<boolean> {
+    try {
+      if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+        const item = new ClipboardItem({
+          'text/plain': new Blob([markdown], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        });
+        await navigator.clipboard.write([item]);
+        return true;
+      }
+    } catch {
+      // Fallback for restricted WebView clipboard permissions
+    }
+    try {
+      let handled = false;
+      const onCopy = (ev: ClipboardEvent) => {
+        if (!ev.clipboardData) return;
+        ev.preventDefault();
+        ev.clipboardData.setData('text/plain', markdown);
+        ev.clipboardData.setData('text/html', html);
+        handled = true;
+      };
+      document.addEventListener('copy', onCopy, { once: true });
+      const ta = document.createElement('textarea');
+      ta.value = markdown;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.pointerEvents = 'none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      document.removeEventListener('copy', onCopy);
+      if (ok || handled) return true;
+    } catch {
+      // Fallback to plain text
+    }
+    return writeClipboardText(markdown);
+  }
+
   // Multi-block & Full-note selection (Cmd/Ctrl+A & cross-block mouse drag) clipboard & dismiss handlers
   $effect(() => {
     if (!selectedRange) return;
@@ -1090,13 +1289,23 @@
     const handleCopy = (e: ClipboardEvent) => {
       if (!note || !selectedRange) return;
       e.preventDefault();
-      e.clipboardData?.setData('text/plain', blocksToMarkdown(getSelectedBlocksSlice()));
+      const slice = getSelectedBlocksSlice();
+      e.clipboardData?.setData('text/plain', blocksToMarkdown(slice));
+      e.clipboardData?.setData(
+        'text/html',
+        blocksToRichHtml(slice, (src) => resolvedImages[src] || src)
+      );
     };
 
     const handleCut = (e: ClipboardEvent) => {
       if (!note || !selectedRange) return;
       e.preventDefault();
-      e.clipboardData?.setData('text/plain', blocksToMarkdown(getSelectedBlocksSlice()));
+      const slice = getSelectedBlocksSlice();
+      e.clipboardData?.setData('text/plain', blocksToMarkdown(slice));
+      e.clipboardData?.setData(
+        'text/html',
+        blocksToRichHtml(slice, (src) => resolvedImages[src] || src)
+      );
       if (!isTrash) {
         replaceSelectedRange([]);
       }
@@ -1378,6 +1587,7 @@
     let currentRev = params.rev;
     docBlockEls[currentId] = node;
     node.innerHTML = params.html;
+    ensureCodeBoundaryAnchors(node);
     docBlockSyncedHtml[currentId] = params.html;
 
     return {
@@ -1392,9 +1602,10 @@
         currentRev = next.rev;
         const needsSync = revChanged || next.html !== docBlockSyncedHtml[currentId];
         if (needsSync) {
-          if (node.innerHTML !== next.html) {
+          if (sanitizeInlineHtml(node.innerHTML) !== next.html) {
             node.innerHTML = next.html;
           }
+          ensureCodeBoundaryAnchors(node);
           docBlockSyncedHtml[currentId] = next.html;
         }
       },
@@ -1508,7 +1719,7 @@
     const blk = blocks[idx];
     if (!isTextBlock(blk)) return;
     const clean = sanitizeInlineHtml(blockEl.innerHTML);
-    if (clean === '' && blockEl.innerHTML !== '') {
+    if (clean === '' && blockEl.innerHTML !== '' && !blockEl.querySelector('code[data-empty-tag="true"]')) {
       blockEl.innerHTML = '';
       setCaretInBlock(blocksRootEl, blockEl, 'start');
     }
@@ -1644,9 +1855,18 @@
     }
 
     if (!isCrossBlock && range.collapsed && span.startEl) {
-      if (type === 'deleteContentBackward' && isCaretAtBlockStart(span.startEl)) {
-        e.preventDefault();
-        handleBackspaceAtStart(span.startIdx);
+      if (type === 'deleteContentBackward') {
+        if (tryRemoveEmptyCodeOnBackspace(span.startEl)) {
+          e.preventDefault();
+          syncSingleBlockFromDom(span.startIdx, span.startEl);
+          return;
+        }
+        if (isCaretAtBlockStart(span.startEl)) {
+          e.preventDefault();
+          handleBackspaceAtStart(span.startIdx);
+          return;
+        }
+        prepareBackspacePastCodeAnchor(span.startEl);
         return;
       }
       if (type === 'deleteContentForward' && isCaretAtBlockEnd(span.startEl)) {
@@ -1682,10 +1902,18 @@
     if (idx < 0 || !isTextBlock(blk)) return;
     activeBlockIdx = idx;
 
-    tryConvertBacktickInlineCode(blockEl);
+    const convertedFence = syncEmptyCodeTags(blockEl, idx > 0);
+    if (!convertedFence) {
+      tryConvertBacktickInlineCode(blockEl);
+    }
 
     const shortcut = detectMarkdownShortcut(blockEl, idx > 0);
     if (shortcut) {
+      if (shortcut.divider) {
+        closeSlashMenu();
+        insertDividerAt(idx, true);
+        return;
+      }
       if (shortcut.codeLang !== undefined) {
         closeSlashMenu();
         insertCodeBlockAt(idx, shortcut.codeLang, '', true);
@@ -1776,9 +2004,18 @@
         deleteCrossBlockRange(range);
         return;
       }
-      if (range.collapsed && span.startEl && isCaretAtBlockStart(span.startEl)) {
-        e.preventDefault();
-        handleBackspaceAtStart(span.startIdx);
+      if (range.collapsed && span.startEl) {
+        if (tryRemoveEmptyCodeOnBackspace(span.startEl)) {
+          e.preventDefault();
+          syncSingleBlockFromDom(span.startIdx, span.startEl);
+          return;
+        }
+        if (isCaretAtBlockStart(span.startEl)) {
+          e.preventDefault();
+          handleBackspaceAtStart(span.startIdx);
+          return;
+        }
+        prepareBackspacePastCodeAnchor(span.startEl);
       }
       return;
     }
@@ -1796,18 +2033,40 @@
       return;
     }
 
-    // 上/下键进入相邻代码块（文本块之间由原生 contenteditable 自由移动与选区）
-    if (e.key === 'ArrowUp' && !e.shiftKey && range.collapsed && span.startEl && isCaretAtBlockStart(span.startEl)) {
-      if (blocks[span.startIdx - 1]?.type === 'code') {
+    // 在行内 <code> 标签边界按左右方向键或 End 键时平滑跳出到普通文本区域
+    if (!isCrossBlock && range.collapsed && span.startEl && !e.shiftKey && !mod && !e.altKey) {
+      if (e.key === 'ArrowRight' && tryEscapeCodeBoundaryOnArrow(span.startEl, 'right')) {
         e.preventDefault();
-        focusBlock(span.startIdx - 1, 'end');
+        return;
+      }
+      if (e.key === 'ArrowLeft' && tryEscapeCodeBoundaryOnArrow(span.startEl, 'left')) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === 'End' && span.startEl.querySelector('code')) {
+        ensureCodeBoundaryAnchors(span.startEl);
+        setCaretInBlock(blocksRootEl, span.startEl, 'end');
+        e.preventDefault();
+        return;
+      }
+    }
+
+    // 上/下键跨过折叠区或进入相邻代码块（文本块之间由原生 contenteditable 自由移动与选区）
+    if (e.key === 'ArrowUp' && !e.shiftKey && range.collapsed && span.startEl && isCaretAtBlockStart(span.startEl)) {
+      let prevIdx = span.startIdx - 1;
+      while (prevIdx >= 0 && hiddenBlockIndices.has(prevIdx)) prevIdx -= 1;
+      if (prevIdx >= 0 && (blocks[prevIdx]?.type === 'code' || prevIdx !== span.startIdx - 1)) {
+        e.preventDefault();
+        focusBlock(prevIdx, 'end');
       }
       return;
     }
     if (e.key === 'ArrowDown' && !e.shiftKey && range.collapsed && span.startEl && isCaretAtBlockEnd(span.startEl)) {
-      if (blocks[span.startIdx + 1]?.type === 'code') {
+      let nextIdx = span.startIdx + 1;
+      while (nextIdx < blocks.length && hiddenBlockIndices.has(nextIdx)) nextIdx += 1;
+      if (nextIdx < blocks.length && (blocks[nextIdx]?.type === 'code' || nextIdx !== span.startIdx + 1)) {
         e.preventDefault();
-        focusBlock(span.startIdx + 1, 'start');
+        focusBlock(nextIdx, 'start');
       }
     }
   }
@@ -1818,11 +2077,17 @@
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
     const range = sel.getRangeAt(0);
     const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
-    if (!span || span.startIdx === span.endIdx) return;
+    if (!span) return;
 
-    const text = extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks);
+    const { markdown, html } = extractSelectedFormatted(
+      blocksRootEl,
+      range,
+      blocks,
+      (src) => resolvedImages[src] || src
+    );
     e.preventDefault();
-    e.clipboardData?.setData('text/plain', text);
+    e.clipboardData?.setData('text/plain', markdown);
+    e.clipboardData?.setData('text/html', html);
   }
 
   function handleDocCut(e: ClipboardEvent): void {
@@ -1831,13 +2096,25 @@
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
     const range = sel.getRangeAt(0);
     const span = getRangeDocSpan(blocksRootEl, range, blocks.length);
-    if (!span || span.startIdx === span.endIdx) return;
+    if (!span) return;
 
-    const text = extractSelectedTextAcrossBlocks(blocksRootEl, range, blocks);
+    const { markdown, html } = extractSelectedFormatted(
+      blocksRootEl,
+      range,
+      blocks,
+      (src) => resolvedImages[src] || src
+    );
     e.preventDefault();
-    e.clipboardData?.setData('text/plain', text);
+    e.clipboardData?.setData('text/plain', markdown);
+    e.clipboardData?.setData('text/html', html);
     if (!isTrash) {
-      deleteCrossBlockRange(range);
+      if (span.startIdx !== span.endIdx) {
+        deleteCrossBlockRange(range);
+      } else if (span.startEl) {
+        range.deleteContents();
+        ensureCodeBoundaryAnchors(span.startEl);
+        syncSingleBlockFromDom(span.startIdx, span.startEl);
+      }
     }
   }
 
@@ -1906,9 +2183,35 @@
         handlePasteMultiline(span.startIdx, beforeHtml, afterHtml, lines);
         return;
       }
+      // 空普通段落粘贴带块级 Markdown 前缀的单行内容（如 `## 标题`、`- [ ] 待办`、`---`）时保留块格式
+      const curBlk = blocks[span.startIdx];
+      if (
+        curBlk &&
+        isTextBlock(curBlk) &&
+        curBlk.type === 'p' &&
+        stripHtmlToText(curBlk.html).trim() === ''
+      ) {
+        const parsedSingle = markdownToBlocks(plain);
+        if (parsedSingle.length === 1 && parsedSingle[0].type !== 'p') {
+          const copy = [...blocks];
+          copy.splice(span.startIdx, 1, parsedSingle[0]);
+          if (parsedSingle[0].type === 'divider' && span.startIdx === copy.length - 1) {
+            copy.push({ id: nextBlockId(), type: 'p', html: '' });
+          }
+          commit(copy, true);
+          focusBlock(
+            parsedSingle[0].type === 'divider'
+              ? Math.min(span.startIdx + 1, copy.length - 1)
+              : span.startIdx,
+            'end'
+          );
+          return;
+        }
+      }
       const htmlData = dt.getData('text/html');
       const insertHtml = htmlData ? sanitizeInlineHtml(htmlData) : escapeHtml(plain);
       document.execCommand('insertHTML', false, insertHtml);
+      ensureCodeBoundaryAnchors(span.startEl);
       syncSingleBlockFromDom(span.startIdx, span.startEl);
     }
   }
@@ -1927,9 +2230,11 @@
     if (blocksRootEl) {
       const blkEl = findDocBlockEl(blocksRootEl, target);
       const idx = getDocBlockIdx(blkEl);
-      if (idx >= 0) {
+      if (idx >= 0 && blkEl) {
         selectedRange = null;
         activeBlockIdx = idx;
+        escapeCodeCaretIfClickedOutside(blkEl, e.clientX);
+        syncEmptyCodeTags(blkEl, false);
       }
     }
   }
@@ -1961,6 +2266,7 @@
     currentMarkdown = prevMd;
     blocks = markdownToBlocks(prevMd);
     domRevision += 1;
+    pruneCollapsedHeadingIds(blocks);
     closeSlashMenu();
     hydrateImages(blocks);
     onChangeContent(note.id, prevMd);
@@ -1975,6 +2281,7 @@
     currentMarkdown = nextMd;
     blocks = markdownToBlocks(nextMd);
     domRevision += 1;
+    pruneCollapsedHeadingIds(blocks);
     closeSlashMenu();
     hydrateImages(blocks);
     onChangeContent(note.id, nextMd);
@@ -2023,16 +2330,23 @@
     }
 
     if (selectedRange) {
-      // 在 Windows WebView2 (Chromium) 中，空原生选区按 Ctrl+C / Ctrl+X 可能不触发 document copy/cut 事件，直接写入剪贴板保证跨平台一致
+      // 在 Windows WebView2 (Chromium) 中，空原生选区按 Ctrl+C / Ctrl+X 可能不触发 document copy/cut 事件，直接写入带格式剪贴板保证跨平台一致
       if (mod && key === 'c') {
         e.preventDefault();
-        void writeClipboardText(blocksToMarkdown(getSelectedBlocksSlice()));
+        const slice = getSelectedBlocksSlice();
+        void writeClipboardFormatted(
+          blocksToMarkdown(slice),
+          blocksToRichHtml(slice, (src) => resolvedImages[src] || src)
+        );
         return;
       }
       if (mod && key === 'x') {
         e.preventDefault();
-        const text = blocksToMarkdown(getSelectedBlocksSlice());
-        void writeClipboardText(text);
+        const slice = getSelectedBlocksSlice();
+        void writeClipboardFormatted(
+          blocksToMarkdown(slice),
+          blocksToRichHtml(slice, (src) => resolvedImages[src] || src)
+        );
         if (!isTrash) {
           replaceSelectedRange([]);
         }
@@ -2086,6 +2400,9 @@
   function focusBlock(index: number, pos: 'start' | 'end' | number = 'end'): void {
     const target = blocks[index];
     if (!target) return;
+    if (hiddenBlockIndices.has(index)) {
+      expandHeadingsCoveringIndex(index);
+    }
     activeBlockIdx = index;
     requestAnimationFrame(() => {
       if (target.type === 'code') {
@@ -2119,13 +2436,24 @@
     if (!isTextBlock(blk)) return;
     const copy = [...blocks];
 
-    // 支持行首输入 ``` 或 ```lang 后回车直接转为代码块
+    // 支持行首输入 --- 后回车直接转为分隔线
     if (idx > 0 && stripHtmlToText(afterHtml).trim() === '') {
-      const fenceMatch = stripHtmlToText(beforeHtml).trim().match(/^```([a-zA-Z0-9_+-]*)$/);
+      const beforeTrimmed = stripHtmlToText(beforeHtml).trim();
+      if (/^-{3,}$/.test(beforeTrimmed)) {
+        insertDividerAt(idx, true);
+        return;
+      }
+      // 支持行首输入 ``` 或 ```lang 后回车直接转为代码块
+      const fenceMatch = beforeTrimmed.match(/^```([a-zA-Z0-9_+-]*)$/);
       if (fenceMatch) {
         insertCodeBlockAt(idx, fenceMatch[1] ?? '', '', true);
         return;
       }
+    }
+
+    // 在已折叠标题内回车时自动展开，确保新插入的正文行可见
+    if (collapsedHeadingIds.has(blk.id)) {
+      expandHeadingById(blk.id);
     }
 
     // 空待办/列表/引用回车自动退出当前列表模式，回归普通正文（苹果备忘录手感）
@@ -2170,6 +2498,9 @@
 
     // 若是非普通正文块（标题/待办/列表/引用），行首退格先降级为普通正文
     if (blk.type !== 'p' && !(idx === 0 && blk.type === 'h1')) {
+      if (collapsedHeadingIds.has(blk.id)) {
+        expandHeadingById(blk.id);
+      }
       copy[idx] = { id: blk.id, type: 'p', html: blk.html };
       commit(copy, true);
       focusBlock(idx, 'start');
@@ -2177,7 +2508,20 @@
     }
 
     if (idx === 0) return;
+
+    // 若上一块处于折叠隐藏状态，先展开该折叠区，避免盲合并隐藏内容
+    if (hiddenBlockIndices.has(idx - 1)) {
+      expandHeadingsCoveringIndex(idx - 1);
+      return;
+    }
+
     const prev = copy[idx - 1];
+    if (prev.type === 'divider') {
+      copy.splice(idx - 1, 1);
+      commit(copy, true);
+      focusBlock(idx - 1, 'start');
+      return;
+    }
     if (!isTextBlock(prev)) {
       if (stripHtmlToText(blk.html).trim() === '') {
         copy.splice(idx, 1);
@@ -2202,7 +2546,20 @@
     const blk = blocks[idx];
     const next = blocks[idx + 1];
     if (!isTextBlock(blk)) return;
+
+    // 若当前标题处于折叠状态，按 Delete 先展开避免误删隐藏内容
+    if (collapsedHeadingIds.has(blk.id)) {
+      expandHeadingById(blk.id);
+      return;
+    }
+
     const copy = [...blocks];
+    if (next.type === 'divider') {
+      copy.splice(idx + 1, 1);
+      commit(copy, true);
+      focusBlock(idx, 'end');
+      return;
+    }
 
     if (isTextBlock(next)) {
       const joinOffset = stripHtmlToText(blk.html).length;
@@ -2224,6 +2581,10 @@
     const step = dir === 'up' ? -1 : 1;
     let cursor = idx + step;
     while (cursor >= 0 && cursor < blocks.length) {
+      if (hiddenBlockIndices.has(cursor)) {
+        cursor += step;
+        continue;
+      }
       const candidate = blocks[cursor];
       if (isTextBlock(candidate) || candidate.type === 'code') {
         focusBlock(cursor, dir === 'up' ? 'end' : 'start');
@@ -2231,6 +2592,32 @@
       }
       cursor += step;
     }
+  }
+
+  function insertDividerAt(idx: number, replaceCurrent = false): void {
+    if (isTrash || !note) return;
+    const safeIdx = Math.min(Math.max(idx, 0), Math.max(blocks.length - 1, 0));
+    const dividerBlk: DividerBlock = {
+      id: nextBlockId(),
+      type: 'divider',
+    };
+    const copy = [...blocks];
+    let dividerIdx = safeIdx;
+
+    if (replaceCurrent && safeIdx > 0) {
+      copy.splice(safeIdx, 1, dividerBlk);
+      dividerIdx = safeIdx;
+    } else {
+      copy.splice(safeIdx + 1, 0, dividerBlk);
+      dividerIdx = safeIdx + 1;
+    }
+
+    const nextBlk = copy[dividerIdx + 1];
+    if (!nextBlk || !isTextBlock(nextBlk)) {
+      copy.splice(dividerIdx + 1, 0, { id: nextBlockId(), type: 'p', html: '' });
+    }
+    commit(copy, true);
+    focusBlock(dividerIdx + 1, 'start');
   }
 
   function handleTransform(idx: number, kind: TextBlockKind, restHtml: string): void {
@@ -2437,6 +2824,9 @@
     }
 
     const nextKind: TextBlockKind = blk.type === kind && kind !== 'p' ? 'p' : kind;
+    if (nextKind !== 'h1' && nextKind !== 'h2' && nextKind !== 'h3' && collapsedHeadingIds.has(blk.id)) {
+      expandHeadingById(blk.id);
+    }
     const copy = [...blocks];
     copy[idx] = {
       id: blk.id,
@@ -2474,8 +2864,26 @@
 
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) {
+      for (const emptyCode of Array.from(
+        blocksRootEl.querySelectorAll<HTMLElement>('code[data-empty-tag="true"]')
+      )) {
+        if ((emptyCode.textContent ?? '').replace(/\u200B/g, '').length === 0) {
+          emptyCode.remove();
+        }
+      }
       reset();
       return;
+    }
+
+    for (const emptyCode of Array.from(
+      blocksRootEl.querySelectorAll<HTMLElement>('code[data-empty-tag="true"]')
+    )) {
+      if (
+        (emptyCode.textContent ?? '').replace(/\u200B/g, '').length === 0 &&
+        (!sel.anchorNode || !emptyCode.contains(sel.anchorNode))
+      ) {
+        emptyCode.remove();
+      }
     }
 
     const anchorEl =
@@ -2582,10 +2990,18 @@
         code.textContent = range.toString();
         range.deleteContents();
         range.insertNode(code);
-        range.setStartAfter(code);
-        range.collapse(true);
+        ensureCodeBoundaryAnchors(editableRoot);
+        const afterNode = code.nextSibling;
+        const nextRange = document.createRange();
+        if (afterNode && afterNode.nodeType === Node.TEXT_NODE) {
+          const afterText = afterNode as Text;
+          nextRange.setStart(afterText, afterText.data.startsWith('\u200B') ? 1 : 0);
+        } else {
+          nextRange.setStartAfter(code);
+        }
+        nextRange.collapse(true);
         sel.removeAllRanges();
-        sel.addRange(range);
+        sel.addRange(nextRange);
       } else {
         return;
       }
@@ -2633,7 +3049,7 @@
 
     const firstLine = lines[0] ?? '';
     const restLines = lines.slice(1);
-    copy[idx] = { ...blk, html: beforeHtml + escapeHtml(firstLine) };
+    copy[idx] = { ...blk, html: beforeHtml + inlineMarkdownToHtml(firstLine) };
 
     const extraBlocks = restLines.length > 0 ? markdownToBlocks(restLines.join('\n')) : [];
     if (extraBlocks.length > 0 && hasAfter) {
@@ -2827,6 +3243,19 @@
       commit(copy, true);
       activeBlockIdx = idx;
       fileInputEl?.click();
+      return;
+    }
+
+    if (item.id === 'divider') {
+      const isRemainingEmpty = stripHtmlToText(cleanedHtml).trim() === '';
+      if (isRemainingEmpty && idx > 0) {
+        insertDividerAt(idx, true);
+      } else {
+        const copy = [...blocks];
+        copy[idx] = { ...blk, html: cleanedHtml };
+        blocks = copy;
+        insertDividerAt(idx, false);
+      }
       return;
     }
 
@@ -3148,6 +3577,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   bind:this={editorSectionEl}
+  data-editor-surface="true"
   tabindex="-1"
   aria-label="备忘录编辑器"
   class="flex-1 min-w-0 flex flex-col h-full relative outline-none"
@@ -3214,7 +3644,7 @@
         <!-- Aa Format Panel Toggle (Desktop inline; mobile puts it on bottom thumb bar) -->
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center px-2 rounded-lg text-sm font-semibold transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn {showFormatBar ? 'btn-hover-accent' : 'btn-hover'} items-center justify-center px-2 rounded-lg text-sm font-semibold"
           style="background: {showFormatBar ? 'var(--m-accent-soft)' : 'transparent'}; color: {showFormatBar ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label="排版格式"
           onmousedown={(e) => e.preventDefault()}
@@ -3225,7 +3655,7 @@
 
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn {activeTextBlock?.type === 'todo' ? 'btn-hover-accent' : 'btn-hover'} items-center justify-center rounded-lg"
           style="background: {activeTextBlock?.type === 'todo' ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === 'todo' ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label="待办清单"
           onmousedown={(e) => e.preventDefault()}
@@ -3240,7 +3670,7 @@
         <button
           bind:this={toolbarTableBtnEl}
           type="button"
-          class="hidden min-[560px]:inline-flex toolbar-table-anchor touch-btn items-center justify-center rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex toolbar-table-anchor touch-btn {toolbarTableOpen ? 'btn-hover-accent' : 'btn-hover'} items-center justify-center rounded-lg"
           style="background: {toolbarTableOpen ? 'var(--m-accent-soft)' : 'transparent'}; color: {toolbarTableOpen ? 'var(--m-accent)' : 'var(--m-muted)'};"
           aria-label="插入表格"
           aria-expanded={toolbarTableOpen}
@@ -3290,7 +3720,7 @@
 
         <button
           type="button"
-          class="hidden min-[560px]:inline-flex touch-btn items-center justify-center rounded-lg transition-colors"
+          class="hidden min-[560px]:inline-flex touch-btn btn-hover items-center justify-center rounded-lg"
           style="color: var(--m-muted);"
           aria-label="插入图片"
           onclick={() => fileInputEl?.click()}
@@ -3323,7 +3753,7 @@
           bind:this={moreBtnEl}
           type="button"
           data-keep-draft="true"
-          class="more-menu-anchor mobile-header-icon-btn touch-btn flex items-center justify-center rounded-xl min-[560px]:rounded-lg transition-colors -mr-1.5 min-[560px]:mr-0"
+          class="more-menu-anchor mobile-header-icon-btn touch-btn btn-hover flex items-center justify-center rounded-xl min-[560px]:rounded-lg -mr-1.5 min-[560px]:mr-0"
           style="background: {moreMenuOpen ? 'var(--m-hover)' : 'transparent'};"
           aria-label="更多操作"
           aria-expanded={moreMenuOpen}
@@ -3357,12 +3787,13 @@
           <div class="w-48 p-1.5 space-y-0.5 text-sm">
             <button
               type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="btn-hover w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left"
               style="color: var(--m-fg);"
               onclick={async () => {
                 closeMoreMenu();
-                const fullText = blocksToMarkdown(blocks);
-                const ok = await writeClipboardText(fullText);
+                const fullMd = blocksToMarkdown(blocks);
+                const fullHtml = blocksToRichHtml(blocks, (src) => resolvedImages[src] || src);
+                const ok = await writeClipboardFormatted(fullMd, fullHtml);
                 onNotify(ok ? '已复制全文' : '复制全文失败，请重试');
               }}
             >
@@ -3375,7 +3806,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="{note.is_pinned ? 'btn-hover-accent' : 'btn-hover'} w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left"
               style="color: {note.is_pinned ? 'var(--m-accent)' : 'var(--m-fg)'};"
               onclick={() => {
                 closeMoreMenu();
@@ -3391,7 +3822,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="btn-hover w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left"
               style="color: var(--m-fg);"
               onclick={async () => {
                 closeMoreMenu();
@@ -3413,7 +3844,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="btn-hover w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left"
               style="color: var(--m-fg);"
               onclick={async () => {
                 closeMoreMenu();
@@ -3438,7 +3869,7 @@
 
             <button
               type="button"
-              class="w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+              class="btn-hover-danger w-full px-2.5 py-2.5 min-[560px]:py-2 rounded-lg flex items-center gap-2 text-left"
               style="color: var(--m-danger);"
               onclick={() => {
                 closeMoreMenu();
@@ -3459,7 +3890,7 @@
       <div class="flex items-center gap-1.5">
         <button
           type="button"
-          class="touch-btn px-3 py-1 rounded-lg text-[13px] font-medium"
+          class="touch-btn btn-hover-accent px-3 py-1 rounded-lg text-[13px] font-medium"
           style="background: var(--m-accent-soft); color: var(--m-accent);"
           onclick={() => onRestore(note.id)}
         >
@@ -3467,7 +3898,7 @@
         </button>
         <button
           type="button"
-          class="touch-btn px-3 py-1 rounded-lg text-[13px] font-medium"
+          class="touch-btn btn-hover-danger px-3 py-1 rounded-lg text-[13px] font-medium"
           style="background: color-mix(in srgb, var(--m-danger) 12%, transparent); color: var(--m-danger);"
           onclick={() => onPurge(note.id)}
         >
@@ -3545,7 +3976,7 @@
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="btn-hover p-2 min-[560px]:p-1.5 rounded-md disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
           aria-label="上一个匹配"
           onclick={() => stepFindMatch(-1)}
@@ -3557,7 +3988,7 @@
         <button
           type="button"
           disabled={findMatchesCount === 0}
-          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80 disabled:opacity-30 disabled:cursor-default"
+          class="btn-hover p-2 min-[560px]:p-1.5 rounded-md disabled:opacity-30 disabled:cursor-default"
           style="color: var(--m-fg);"
           aria-label="下一个匹配"
           onclick={() => stepFindMatch(1)}
@@ -3568,7 +3999,7 @@
         </button>
         <button
           type="button"
-          class="p-2 min-[560px]:p-1.5 rounded-md transition-colors hover:opacity-80"
+          class="btn-hover p-2 min-[560px]:p-1.5 rounded-md"
           style="color: var(--m-muted);"
           aria-label="关闭查找"
           onclick={closeFind}
@@ -3598,7 +4029,7 @@
         ] as item (item.kind)}
           <button
             type="button"
-            class="px-2.5 py-1 rounded-md transition-colors"
+            class="{activeTextBlock?.type === item.kind ? 'btn-hover-accent' : 'btn-hover'} px-2.5 py-1 rounded-md"
             style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-fg)'}; font-weight: {item.kind === 'p' ? '400' : '600'};"
             onmousedown={(e) => e.preventDefault()}
             onclick={() => setActiveBlockType(item.kind)}
@@ -3612,7 +4043,7 @@
       <div class="flex flex-wrap items-center gap-1 pr-2 border-r" style="border-color: var(--m-border);">
         <button
           type="button"
-          class="w-8 h-8 rounded-md text-sm font-bold hover:opacity-80"
+          class="btn-hover-surface w-8 h-8 rounded-md text-sm font-bold"
           style="background: var(--m-hover); color: var(--m-fg);"
           aria-label="加粗"
           onmousedown={(e) => e.preventDefault()}
@@ -3622,7 +4053,7 @@
         </button>
         <button
           type="button"
-          class="w-8 h-8 rounded-md text-sm italic hover:opacity-80"
+          class="btn-hover-surface w-8 h-8 rounded-md text-sm italic"
           style="background: var(--m-hover); color: var(--m-fg);"
           aria-label="斜体"
           onmousedown={(e) => e.preventDefault()}
@@ -3632,7 +4063,7 @@
         </button>
         <button
           type="button"
-          class="w-8 h-8 rounded-md text-sm underline hover:opacity-80"
+          class="btn-hover-surface w-8 h-8 rounded-md text-sm underline"
           style="background: var(--m-hover); color: var(--m-fg);"
           aria-label="下划线"
           onmousedown={(e) => e.preventDefault()}
@@ -3642,7 +4073,7 @@
         </button>
         <button
           type="button"
-          class="w-8 h-8 rounded-md text-sm line-through hover:opacity-80"
+          class="btn-hover-surface w-8 h-8 rounded-md text-sm line-through"
           style="background: var(--m-hover); color: var(--m-fg);"
           aria-label="删除线"
           onmousedown={(e) => e.preventDefault()}
@@ -3652,7 +4083,7 @@
         </button>
         <button
           type="button"
-          class="px-2.5 h-8 rounded-md text-sm font-mono hover:opacity-80"
+          class="btn-hover-surface px-2.5 h-8 rounded-md text-sm font-mono"
           style="background: var(--m-hover); color: var(--m-fg);"
           aria-label="等宽代码"
           onmousedown={(e) => e.preventDefault()}
@@ -3671,7 +4102,7 @@
         ] as item (item.kind)}
           <button
             type="button"
-            class="px-2.5 py-1 rounded-md transition-colors"
+            class="{activeTextBlock?.type === item.kind ? 'btn-hover-accent' : 'btn-hover'} px-2.5 py-1 rounded-md"
             style="background: {activeTextBlock?.type === item.kind ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeTextBlock?.type === item.kind ? 'var(--m-accent)' : 'var(--m-muted)'};"
             onmousedown={(e) => e.preventDefault()}
             onclick={() => setActiveBlockType(item.kind)}
@@ -3681,7 +4112,7 @@
         {/each}
         <button
           type="button"
-          class="px-2.5 py-1 rounded-md font-mono transition-colors"
+          class="{activeIsCodeBlock ? 'btn-hover-accent' : 'btn-hover'} px-2.5 py-1 rounded-md font-mono"
           style="background: {activeIsCodeBlock ? 'var(--m-accent-soft)' : 'transparent'}; color: {activeIsCodeBlock ? 'var(--m-accent)' : 'var(--m-muted)'};"
           onmousedown={(e) => e.preventDefault()}
           onclick={toggleActiveCodeBlock}
@@ -3772,7 +4203,7 @@
           <p class="text-sm mb-4" style="color: var(--m-muted);">按 {MOD_LABEL}N 或点击下方按钮快速开始记录</p>
           <button
             type="button"
-            class="px-4 py-2 rounded-lg text-sm font-medium"
+            class="btn-hover-solid px-4 py-2 rounded-lg text-sm font-medium"
             style="background: var(--m-accent); color: #ffffff;"
             onclick={onCreateNote}
           >
@@ -3794,7 +4225,7 @@
               data-keep-draft="true"
               aria-label="选择文件夹"
               aria-expanded={folderMenuOpen}
-              class="folder-picker-anchor inline-flex items-center gap-1 text-[13px] px-1.5 py-0.5 -mx-1 rounded-md outline-none max-w-[160px] min-[560px]:max-w-[200px] transition-colors hover:opacity-85 disabled:opacity-60 disabled:cursor-default"
+              class="folder-picker-anchor btn-hover inline-flex items-center gap-1 text-[13px] px-1.5 py-0.5 -mx-1 rounded-md outline-none max-w-[160px] min-[560px]:max-w-[200px] disabled:opacity-60 disabled:cursor-default"
               style="background: {folderMenuOpen ? 'var(--m-active)' : 'transparent'}; color: {folderMenuOpen ? 'var(--m-fg)' : 'var(--m-muted)'};"
               onclick={toggleFolderMenu}
             >
@@ -3845,7 +4276,7 @@
               <div class="w-48 max-h-64 overflow-y-auto thin-scroll p-1.5 space-y-0.5 text-sm">
                 <button
                   type="button"
-                  class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+                  class="{!note.folder_id ? '' : 'btn-hover'} w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
                   style="background: {!note.folder_id ? 'var(--m-active)' : 'transparent'}; color: {!note.folder_id ? 'var(--m-fg)' : 'var(--m-muted)'};"
                   onclick={() => {
                     closeFolderMenu();
@@ -3862,7 +4293,7 @@
                 {#each folders as f (f.id)}
                   <button
                     type="button"
-                    class="w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
+                    class="{note.folder_id === f.id ? '' : 'btn-hover'} w-full px-2.5 py-2.5 min-[560px]:py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition-colors"
                     style="background: {note.folder_id === f.id ? 'var(--m-active)' : 'transparent'}; color: {note.folder_id === f.id ? 'var(--m-fg)' : 'var(--m-muted)'};"
                     onclick={() => {
                       closeFolderMenu();
@@ -3922,11 +4353,14 @@
             onclick={handleDocClick}
           >
             {#each blocks as block, idx (block.id)}
+              {@const isFoldedHidden = hiddenBlockIndices.has(idx)}
               <div
                 data-block-idx={idx}
                 data-block-id={block.id}
-                contenteditable={block.type === 'table' || block.type === 'code' || block.type === 'image' ? 'false' : undefined}
-                class:doc-isolated-block={block.type === 'table' || block.type === 'code' || block.type === 'image'}
+                contenteditable={block.type === 'table' || block.type === 'code' || block.type === 'image' || block.type === 'divider' ? 'false' : undefined}
+                aria-hidden={isFoldedHidden ? 'true' : undefined}
+                class:doc-isolated-block={block.type === 'table' || block.type === 'code' || block.type === 'image' || block.type === 'divider'}
+                class:doc-block-folded={isFoldedHidden}
                 class:block-item-selected={isBlockSelected(idx)}
               >
             {#if block.type === 'table'}
@@ -3987,7 +4421,7 @@
                         <div class="flex items-center gap-1.5">
                           <button
                             type="button"
-                            class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
+                            class="btn-hover-surface px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded"
                             style="background: var(--m-hover);"
                             onmousedown={(e) => e.preventDefault()}
                             onclick={() => addTableRow(idx)}
@@ -3996,7 +4430,7 @@
                           </button>
                           <button
                             type="button"
-                            class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
+                            class="btn-hover-surface px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded"
                             style="background: var(--m-hover);"
                             onmousedown={(e) => e.preventDefault()}
                             onclick={() => addTableCol(idx)}
@@ -4006,7 +4440,7 @@
                           {#if block.rows.length > 1}
                             <button
                               type="button"
-                              class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
+                              class="btn-hover px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded"
                               onmousedown={(e) => e.preventDefault()}
                               onclick={() => removeTableRow(idx)}
                             >
@@ -4016,7 +4450,7 @@
                           {#if (block.rows[0]?.length ?? 0) > 1}
                             <button
                               type="button"
-                              class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
+                              class="btn-hover px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded"
                               onmousedown={(e) => e.preventDefault()}
                               onclick={() => removeTableCol(idx)}
                             >
@@ -4026,7 +4460,7 @@
                         </div>
                         <button
                           type="button"
-                          class="px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded hover:opacity-80"
+                          class="btn-hover-danger px-2.5 py-2 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded-md min-[560px]:rounded"
                           style="color: var(--m-danger);"
                           onmousedown={(e) => e.preventDefault()}
                           onclick={() => deleteBlock(idx)}
@@ -4068,7 +4502,7 @@
                   <div class="flex items-center gap-1.5">
                     <button
                       type="button"
-                      class="px-2.5 py-1.5 min-[560px]:px-2 min-[560px]:py-0.5 rounded text-xs transition-opacity hover:opacity-80"
+                      class="btn-hover-surface px-2.5 py-1.5 min-[560px]:px-2 min-[560px]:py-0.5 rounded text-xs"
                       style="background: var(--m-hover); color: {copiedCodeBlockId === block.id ? 'var(--m-success)' : 'var(--m-muted)'};"
                       onmousedown={(e) => e.preventDefault()}
                       onclick={() => void copyCodeBlock(block)}
@@ -4078,7 +4512,7 @@
                     {#if !isTrash}
                       <button
                         type="button"
-                        class="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-2.5 py-1.5 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded text-xs transition-opacity"
+                        class="btn-hover-danger opacity-0 group-hover:opacity-100 focus:opacity-100 [@media(hover:none)]:opacity-100 px-2.5 py-1.5 min-[560px]:px-1.5 min-[560px]:py-0.5 rounded text-xs transition-opacity"
                         style="color: var(--m-danger);"
                         onmousedown={(e) => e.preventDefault()}
                         onclick={() => deleteBlock(idx)}
@@ -4157,7 +4591,7 @@
                     <div class="absolute top-2 right-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100 transition-opacity flex items-center gap-1">
                       <button
                         type="button"
-                        class="px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
+                        class="btn-hover px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
                         style="background: var(--m-card); color: var(--m-fg);"
                         onclick={() => cycleImageSize(idx)}
                       >
@@ -4165,7 +4599,7 @@
                       </button>
                       <button
                         type="button"
-                        class="px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
+                        class="btn-hover-danger px-2.5 py-1 rounded-md text-[13px] font-medium shadow-sm"
                         style="background: var(--m-card); color: var(--m-danger);"
                         onclick={() => deleteBlock(idx)}
                       >
@@ -4227,6 +4661,78 @@
                     class="rich-editable doc-block-text block-body"
                     use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
                   ></div>
+                </div>
+              </div>
+            {:else if block.type === 'divider'}
+              <div class="divider-block-wrap group/divider my-2.5 py-2 flex items-center gap-2 select-none">
+                <hr class="divider-block-line flex-1 border-0" />
+                {#if !isTrash}
+                  <button
+                    type="button"
+                    contenteditable="false"
+                    aria-label="删除分隔线"
+                    class="btn-hover-danger opacity-0 group-hover/divider:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-70 px-1.5 py-0.5 rounded text-xs transition-opacity shrink-0"
+                    style="color: var(--m-muted); background: var(--m-hover);"
+                    onmousedown={(e) => e.preventDefault()}
+                    onclick={() => deleteBlock(idx)}
+                  >
+                    删除
+                  </button>
+                {/if}
+              </div>
+            {:else if idx > 0 && (block.type === 'h1' || block.type === 'h2' || block.type === 'h3')}
+              {@const foldedCount = getFoldedChildCount(idx)}
+              {@const isHeadingFolded = collapsedHeadingIds.has(block.id)}
+              {@const canFoldHeading = foldedCount > 0 || isHeadingFolded}
+              <div class="heading-fold-row heading-fold-{block.type} group/heading">
+                {#if canFoldHeading}
+                  <button
+                    type="button"
+                    contenteditable="false"
+                    aria-expanded={!isHeadingFolded}
+                    aria-label={isHeadingFolded ? '展开标题下内容' : '折叠标题下内容'}
+                    class="heading-fold-btn select-none"
+                    class:is-folded={isHeadingFolded}
+                    onmousedown={(e) => e.preventDefault()}
+                    onclick={() => toggleHeadingCollapse(block.id)}
+                  >
+                    <svg
+                      aria-hidden="true"
+                      class="heading-fold-chevron"
+                      class:folded={isHeadingFolded}
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2.4"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <polyline points="6 9 12 15 18 9" />
+                    </svg>
+                  </button>
+                {/if}
+                <div class="flex-1 min-w-0 flex items-baseline gap-2">
+                  <div
+                    data-doc-block-id={block.id}
+                    data-doc-block-idx={idx}
+                    data-placeholder={blockPlaceholder(idx, block.type)}
+                    class="rich-editable doc-block-text flex-1 min-w-0 {blockClassName(block.type)}"
+                    use:syncDocBlock={{ id: block.id, html: block.html, rev: domRevision }}
+                  ></div>
+                  {#if isHeadingFolded && foldedCount > 0}
+                    <button
+                      type="button"
+                      contenteditable="false"
+                      aria-label="展开折叠内容"
+                      class="heading-folded-pill select-none shrink-0"
+                      onmousedown={(e) => e.preventDefault()}
+                      onclick={() => toggleHeadingCollapse(block.id)}
+                    >
+                      ···
+                    </button>
+                  {/if}
                 </div>
               </div>
             {:else}
@@ -4743,7 +5249,7 @@
       <div class="px-4 py-2.5 border-b flex items-center justify-between gap-3 text-sm shrink-0" style="border-color: var(--m-border);">
         <span class="truncate font-medium">{lightboxAlt}</span>
         <form method="dialog" class="shrink-0">
-          <button type="submit" class="px-2.5 py-0.5 rounded" style="background: var(--m-hover); color: var(--m-muted);">
+          <button type="submit" class="btn-hover-surface px-2.5 py-0.5 rounded" style="background: var(--m-hover); color: var(--m-muted);">
             关闭
           </button>
         </form>
@@ -4773,7 +5279,7 @@
         <div class="w-32 p-1.5 space-y-0.5 text-sm">
           <button
             type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
+            class="btn-hover w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
             style="color: var(--m-fg);"
             onmousedown={(e) => e.preventDefault()}
             onclick={() => {
@@ -4795,13 +5301,13 @@
     {/if}
   </dialog>
 
-  <!-- Editor Right-Click Context Menu Popover (Copy Image / Copy Selected Text) -->
+  <!-- Editor Right-Click Context Menu Popover (Copy Image) -->
   <div
     bind:this={editorContextPopoverEl}
     data-keep-draft="true"
     popover="manual"
     class="editor-context-popover rounded-xl border shadow-xl overflow-hidden"
-    class:editor-context-popover-open={Boolean(editorContext && !(editorContext.kind === 'image' && editorContext.inLightbox))}
+    class:editor-context-popover-open={Boolean(editorContext && !editorContext.inLightbox)}
     style="
       --sf-left: {editorContextLeft}px;
       --sf-top: {editorContextTop}px;
@@ -4809,51 +5315,27 @@
       border-color: var(--m-border);
     "
   >
-    {#if editorContext && !(editorContext.kind === 'image' && editorContext.inLightbox)}
+    {#if editorContext && !editorContext.inLightbox}
       <div class="w-32 p-1.5 space-y-0.5 text-sm">
-        {#if editorContext.kind === 'image'}
-          <button
-            type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
-            style="color: var(--m-fg);"
-            onmousedown={(e) => e.preventDefault()}
-            onclick={() => {
-              const target = editorContext;
-              closeEditorContextMenu();
-              if (target && target.kind === 'image') {
-                void copyImageToClipboard(target.src, target.imgEl);
-              }
-            }}
-          >
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="9" y="9" width="13" height="13" rx="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-            </svg>
-            <span>复制图片</span>
-          </button>
-        {:else}
-          <button
-            type="button"
-            class="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left transition-colors hover:opacity-85"
-            style="color: var(--m-fg);"
-            onmousedown={(e) => e.preventDefault()}
-            onclick={() => {
-              const target = editorContext;
-              closeEditorContextMenu();
-              if (target && target.kind === 'text') {
-                void writeClipboardText(target.text).then((ok) => {
-                  onNotify(ok ? '已复制' : '复制失败，请重试');
-                });
-              }
-            }}
-          >
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="9" y="9" width="13" height="13" rx="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-            </svg>
-            <span>复制</span>
-          </button>
-        {/if}
+        <button
+          type="button"
+          class="btn-hover w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2 text-left"
+          style="color: var(--m-fg);"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => {
+            const target = editorContext;
+            closeEditorContextMenu();
+            if (target) {
+              void copyImageToClipboard(target.src, target.imgEl);
+            }
+          }}
+        >
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+          <span>复制图片</span>
+        </button>
       </div>
     {/if}
   </div>

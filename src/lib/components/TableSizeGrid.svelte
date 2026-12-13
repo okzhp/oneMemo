@@ -36,7 +36,7 @@
       {#if showBack && onBack}
         <button
           type="button"
-          class="p-0.5 rounded-md transition-colors hover:opacity-80"
+          class="btn-hover p-0.5 rounded-md"
           style="color: var(--m-muted);"
           aria-label="返回格式列表"
           onmousedown={(e) => e.preventDefault()}
@@ -111,7 +111,7 @@
     <span class="text-xs" style="color: var(--m-muted);">方向键微调 · ↵ 确认</span>
     <button
       type="button"
-      class="px-2.5 py-0.5 rounded-md text-[13px] font-medium transition-opacity hover:opacity-90 shrink-0"
+      class="btn-hover-solid px-2.5 py-0.5 rounded-md text-[13px] font-medium shrink-0"
       style="background: var(--m-accent); color: #ffffff;"
       onmousedown={(e) => e.preventDefault()}
       onclick={() => onSelect(rows, cols)}

@@ -1,6 +1,16 @@
 <script lang="ts">
+  import {
+    ensureCodeBoundaryAnchors,
+    escapeCodeCaretIfClickedOutside,
+    extractInlineHtmlFromRange,
+    prepareBackspacePastCodeAnchor,
+    syncEmptyCodeTags,
+    tryConvertBacktickInlineCode,
+    tryEscapeCodeBoundaryOnArrow,
+    tryRemoveEmptyCodeOnBackspace,
+  } from '../editor/docSelection';
   import { isImeConfirmEvent } from '../editor/ime';
-  import { sanitizeInlineHtml } from '../editor/markdown';
+  import { inlineHtmlToMarkdown, sanitizeInlineHtml } from '../editor/markdown';
   import type { SlashTriggerPayload } from '../editor/slashCommands';
   import type { TextBlockKind } from '../types';
 
@@ -58,6 +68,7 @@
   function initHtml(node: HTMLDivElement, initialHtml: string) {
     // 挂载瞬间同步写入 innerHTML，避免新块首帧出现空白或占位符闪烁
     node.innerHTML = initialHtml;
+    ensureCodeBoundaryAnchors(node);
     lastSyncedRev = revision;
     lastEmittedHtml = initialHtml;
     return {};
@@ -68,10 +79,11 @@
     // 仅在切换笔记/块类型或外部主动同步时刷新 DOM，且内容一致时跳过写入，避免同步闪烁与光标跳动
     const needSync = revision !== lastSyncedRev || (document.activeElement !== el && html !== lastEmittedHtml);
     if (needSync) {
-      if (el.innerHTML !== html) {
+      if (sanitizeInlineHtml(el.innerHTML) !== html) {
         const isFocused = document.activeElement === el;
         const savedCaret = isFocused ? getCaretTextOffset() : null;
         el.innerHTML = html;
+        ensureCodeBoundaryAnchors(el);
         if (isFocused && savedCaret !== null) {
           const totalLen = (el.textContent ?? '').length;
           const pos = findTextPosition(el, Math.min(savedCaret, totalLen));
@@ -233,7 +245,7 @@
     const probe = document.createRange();
     probe.selectNodeContents(el);
     probe.setEnd(range.startContainer, range.startOffset);
-    return probe.toString().length === 0;
+    return probe.toString().replace(/\u200B/g, '').length === 0;
   }
 
   function isCaretAtEnd(): boolean {
@@ -244,7 +256,7 @@
     const probe = document.createRange();
     probe.selectNodeContents(el);
     probe.setStart(range.endContainer, range.endOffset);
-    return probe.toString().length === 0;
+    return probe.toString().replace(/\u200B/g, '').length === 0;
   }
 
   function splitHtmlAtCaret(): [string, string] {
@@ -314,72 +326,17 @@
     return false;
   }
 
-  /**
-   * 实时识别行内反引号包裹语法（`code`），在输入闭合反引号后立即转为 <code> 节点，
-   * 并在 <code> 后放置零宽字符文本节点，防止 WebKit 光标被吸附在 <code> 内部
-   */
-  function convertLiveInlineCode(): boolean {
-    if (!el) return false;
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed || !el.contains(sel.anchorNode)) {
-      return false;
-    }
-    const anchorNode = sel.anchorNode;
-    if (!anchorNode || anchorNode.nodeType !== Node.TEXT_NODE) {
-      return false;
-    }
-    if (anchorNode.parentElement?.closest('code')) {
-      return false;
-    }
-
-    const textNode = anchorNode as Text;
-    const fullText = textNode.data;
-    const caretOffset = sel.anchorOffset;
-    const before = fullText.slice(0, caretOffset);
-
-    // 匹配光标前刚闭合的 `内容`（排除 ``` 代码块围栏，要求前导非反引号且内容非空）
-    const match = before.match(/(^|[^`])`([^`\n]+)`$/);
-    if (!match) return false;
-
-    const codeContent = match[2];
-    if (!codeContent || codeContent.trim() === '') return false;
-
-    const matchStart = before.length - codeContent.length - 2;
-    const prefixText = fullText.slice(0, matchStart);
-    const suffixText = fullText.slice(caretOffset);
-
-    const parent = textNode.parentNode;
-    if (!parent) return false;
-
-    const frag = document.createDocumentFragment();
-    if (prefixText) {
-      frag.appendChild(document.createTextNode(prefixText));
-    }
-    const codeEl = document.createElement('code');
-    codeEl.textContent = codeContent;
-    frag.appendChild(codeEl);
-
-    const afterNode = document.createTextNode(suffixText.length > 0 ? suffixText : '\u200B');
-    frag.appendChild(afterNode);
-
-    parent.replaceChild(frag, textNode);
-
-    const nextRange = document.createRange();
-    nextRange.setStart(afterNode, suffixText.length > 0 ? 0 : 1);
-    nextRange.collapse(true);
-    sel.removeAllRanges();
-    sel.addRange(nextRange);
-    return true;
-  }
-
   function handleInput(): void {
-    if (composing) return;
+    if (composing || !el) return;
     if (checkMarkdownShortcut()) {
       lastSlashSpan = null;
       onSlashChange?.(null);
       return;
     }
-    convertLiveInlineCode();
+    const convertedFence = syncEmptyCodeTags(el, false);
+    if (!convertedFence) {
+      tryConvertBacktickInlineCode(el);
+    }
     emitCurrent();
     syncSlashTrigger();
   }
@@ -482,10 +439,32 @@
       return;
     }
 
-    if (e.key === 'Backspace' && onBackspaceAtStart && isCaretAtStart()) {
-      e.preventDefault();
-      onBackspaceAtStart();
-      return;
+    if (e.key === 'Backspace') {
+      if (el && tryRemoveEmptyCodeOnBackspace(el)) {
+        e.preventDefault();
+        emitCurrent();
+        return;
+      }
+      if (onBackspaceAtStart && isCaretAtStart()) {
+        e.preventDefault();
+        onBackspaceAtStart();
+        return;
+      }
+      if (el) prepareBackspacePastCodeAnchor(el);
+    }
+
+    if (e.key === 'ArrowRight' && !e.shiftKey && !mod && el) {
+      if (tryEscapeCodeBoundaryOnArrow(el, 'right')) {
+        e.preventDefault();
+        return;
+      }
+    }
+
+    if (e.key === 'ArrowLeft' && !e.shiftKey && !mod && el) {
+      if (tryEscapeCodeBoundaryOnArrow(el, 'left')) {
+        e.preventDefault();
+        return;
+      }
     }
 
     if (e.key === 'ArrowUp' && onNavigate && isCaretAtStart()) {
@@ -497,6 +476,23 @@
     if (e.key === 'ArrowDown' && onNavigate && isCaretAtEnd()) {
       e.preventDefault();
       onNavigate('down');
+    }
+  }
+
+  function handleCopyOrCut(e: ClipboardEvent, isCut: boolean): void {
+    if (!el) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed || !el.contains(sel.anchorNode)) return;
+    const range = sel.getRangeAt(0);
+    const sliceHtml = extractInlineHtmlFromRange(el, range);
+    const md = inlineHtmlToMarkdown(sliceHtml);
+    e.preventDefault();
+    e.clipboardData?.setData('text/plain', md);
+    e.clipboardData?.setData('text/html', sliceHtml);
+    if (isCut && !disabled) {
+      range.deleteContents();
+      ensureCodeBoundaryAnchors(el);
+      emitCurrent();
     }
   }
 
@@ -565,8 +561,14 @@
       syncSlashTrigger();
     }
   }}
-  onclick={() => {
+  onclick={(e) => {
+    if (el) {
+      escapeCodeCaretIfClickedOutside(el, e.clientX);
+      syncEmptyCodeTags(el, false);
+    }
     if (allowSlashMenu) syncSlashTrigger();
   }}
+  oncopy={(e) => handleCopyOrCut(e, false)}
+  oncut={(e) => handleCopyOrCut(e, true)}
   onpaste={handlePaste}
 ></div>
